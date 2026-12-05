@@ -121,11 +121,41 @@ int chess_find_king(const GameState *state, ChessColor color);
 int chess_is_square_attacked(const GameState *state, int sq, ChessColor by_color);
 int chess_is_in_check(const GameState *state, ChessColor color);
 
+/* Game evaluation outcomes and end reasons (technical-design.md sections 5 & 7) */
+typedef enum {
+    CHESS_OUTCOME_ONGOING   = 0,
+    CHESS_OUTCOME_WHITE_WIN = 1,
+    CHESS_OUTCOME_BLACK_WIN = 2,
+    CHESS_OUTCOME_DRAW      = 3
+} ChessOutcome;
+
+typedef enum {
+    CHESS_END_NONE                  = 0,
+    CHESS_END_CHECKMATE             = 1,
+    CHESS_END_STALEMATE             = 2,
+    CHESS_END_REPETITION            = 3,
+    CHESS_END_FIFTY_MOVE            = 4,
+    CHESS_END_INSUFFICIENT_MATERIAL = 5
+} ChessEndReason;
+
 /* Validate and apply a move without mutating `state` on error */
 ChessStatus chess_try_move(const GameState *state,
                            const ChessMove *move,
                            GameState *out_next,
                            uint32_t *out_flags);
+
+/* Legal move & endgame evaluation (FR-08, P-07) */
+int chess_has_any_legal_move(const GameState *state);
+int chess_is_threefold_repetition(const GameState *state);
+int chess_is_fifty_move_draw(const GameState *state);
+int chess_is_insufficient_material(const GameState *state);
+
+ChessStatus chess_evaluate(const GameState *state,
+                           ChessOutcome *out_outcome,
+                           ChessEndReason *out_reason);
+
+const char *chess_outcome_to_str(ChessOutcome outcome);
+const char *chess_end_reason_to_str(ChessEndReason reason);
 
 #ifdef __cplusplus
 }

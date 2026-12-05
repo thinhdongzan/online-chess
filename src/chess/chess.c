@@ -689,3 +689,282 @@ ChessStatus chess_try_move(const GameState *state,
     }
     return CHESS_OK;
 }
+
+static int try_candidate_move(const GameState *state, int from_sq, int to_sq, char promo)
+{
+    ChessMove m;
+    GameState tmp;
+    m.from_sq = from_sq;
+    m.to_sq = to_sq;
+    m.promotion = promo;
+    return (chess_try_move(state, &m, &tmp, NULL) == CHESS_OK) ? 1 : 0;
+}
+
+int chess_has_any_legal_move(const GameState *state)
+{
+    if (state == NULL ||
+        (state->turn != CHESS_COLOR_WHITE && state->turn != CHESS_COLOR_BLACK)) {
+        return 0;
+    }
+
+    static const int knight_dr[8] = { -2, -2, -1, -1,  1,  1,  2,  2 };
+    static const int knight_dc[8] = { -1,  1, -2,  2, -2,  2, -1,  1 };
+    static const int ray_dr[8]    = { -1,  1,  0,  0, -1, -1,  1,  1 };
+    static const int ray_dc[8]    = {  0,  0, -1,  1, -1,  1, -1,  1 };
+
+    for (int sq = 0; sq < CHESS_BOARD_SIZE; ++sq) {
+        ChessPiece p = state->board[sq];
+        if (p.type == CHESS_PIECE_EMPTY || p.color != state->turn) {
+            continue;
+        }
+
+        int r = sq / 8;
+        int c = sq % 8;
+
+        switch (p.type) {
+            case CHESS_PIECE_PAWN: {
+                int forward = (p.color == CHESS_COLOR_WHITE) ? -1 : 1;
+                int promo_row = (p.color == CHESS_COLOR_WHITE) ? 0 : 7;
+                int nr = r + forward;
+                if (nr >= 0 && nr < 8) {
+                    char promo = (nr == promo_row) ? 'q' : '\0';
+                    if (try_candidate_move(state, sq, nr * 8 + c, promo)) {
+                        return 1;
+                    }
+                    if (c > 0 && try_candidate_move(state, sq, nr * 8 + (c - 1), promo)) {
+                        return 1;
+                    }
+                    if (c < 7 && try_candidate_move(state, sq, nr * 8 + (c + 1), promo)) {
+                        return 1;
+                    }
+                }
+                int nr2 = r + 2 * forward;
+                if (nr2 >= 0 && nr2 < 8) {
+                    if (try_candidate_move(state, sq, nr2 * 8 + c, '\0')) {
+                        return 1;
+                    }
+                }
+                break;
+            }
+
+            case CHESS_PIECE_KNIGHT:
+                for (int i = 0; i < 8; ++i) {
+                    int nr = r + knight_dr[i];
+                    int nc = c + knight_dc[i];
+                    if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                        if (try_candidate_move(state, sq, nr * 8 + nc, '\0')) {
+                            return 1;
+                        }
+                    }
+                }
+                break;
+
+            case CHESS_PIECE_KING:
+                for (int dr = -1; dr <= 1; ++dr) {
+                    for (int dc = -1; dc <= 1; ++dc) {
+                        if (dr == 0 && dc == 0) {
+                            continue;
+                        }
+                        int nr = r + dr;
+                        int nc = c + dc;
+                        if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                            if (try_candidate_move(state, sq, nr * 8 + nc, '\0')) {
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                break;
+
+            case CHESS_PIECE_ROOK:
+            case CHESS_PIECE_BISHOP:
+            case CHESS_PIECE_QUEEN: {
+                int start_d = (p.type == CHESS_PIECE_BISHOP) ? 4 : 0;
+                int end_d   = (p.type == CHESS_PIECE_ROOK)   ? 4 : 8;
+                for (int d = start_d; d < end_d; ++d) {
+                    int nr = r + ray_dr[d];
+                    int nc = c + ray_dc[d];
+                    while (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                        int target_sq = nr * 8 + nc;
+                        ChessPiece t = state->board[target_sq];
+                        if (t.type != CHESS_PIECE_EMPTY && t.color == p.color) {
+                            break;
+                        }
+                        if (try_candidate_move(state, sq, target_sq, '\0')) {
+                            return 1;
+                        }
+                        if (t.type != CHESS_PIECE_EMPTY) {
+                            break;
+                        }
+                        nr += ray_dr[d];
+                        nc += ray_dc[d];
+                    }
+                }
+                break;
+            }
+
+            case CHESS_PIECE_EMPTY:
+            default:
+                break;
+        }
+    }
+
+    return 0;
+}
+
+int chess_is_threefold_repetition(const GameState *state)
+{
+    if (state == NULL || state->history_count < 3U) {
+        return 0;
+    }
+    uint64_t current_hash = chess_compute_position_hash(state);
+    int matches = 0;
+    for (size_t i = 0U; i < state->history_count; ++i) {
+        if (state->position_hashes[i] == current_hash) {
+            matches++;
+            if (matches >= 3) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int chess_is_fifty_move_draw(const GameState *state)
+{
+    if (state == NULL) {
+        return 0;
+    }
+    return (state->halfmove_clock >= 100) ? 1 : 0;
+}
+
+int chess_is_insufficient_material(const GameState *state)
+{
+    if (state == NULL) {
+        return 0;
+    }
+
+    int white_bishops = 0;
+    int black_bishops = 0;
+    int white_knights = 0;
+    int black_knights = 0;
+    int white_bishop_sq_color = -1;
+    int black_bishop_sq_color = -1;
+
+    for (int sq = 0; sq < CHESS_BOARD_SIZE; ++sq) {
+        ChessPiece p = state->board[sq];
+        if (p.type == CHESS_PIECE_EMPTY || p.type == CHESS_PIECE_KING) {
+            continue;
+        }
+        /* Any Pawn, Rook, or Queen can still deliver checkmate */
+        if (p.type == CHESS_PIECE_PAWN ||
+            p.type == CHESS_PIECE_ROOK ||
+            p.type == CHESS_PIECE_QUEEN) {
+            return 0;
+        }
+        int sq_color = ((sq / 8) + (sq % 8)) % 2;
+        if (p.type == CHESS_PIECE_BISHOP) {
+            if (p.color == CHESS_COLOR_WHITE) {
+                white_bishops++;
+                white_bishop_sq_color = sq_color;
+            } else {
+                black_bishops++;
+                black_bishop_sq_color = sq_color;
+            }
+        } else if (p.type == CHESS_PIECE_KNIGHT) {
+            if (p.color == CHESS_COLOR_WHITE) {
+                white_knights++;
+            } else {
+                black_knights++;
+            }
+        }
+    }
+
+    int total_minor = white_bishops + black_bishops + white_knights + black_knights;
+
+    /* K vs K, K+B vs K, or K+N vs K */
+    if (total_minor <= 1) {
+        return 1;
+    }
+
+    /* K+B vs K+B with both bishops on same-colored squares (P-07) */
+    if (total_minor == 2 && white_bishops == 1 && black_bishops == 1 &&
+        white_bishop_sq_color == black_bishop_sq_color) {
+        return 1;
+    }
+
+    return 0;
+}
+
+ChessStatus chess_evaluate(const GameState *state,
+                           ChessOutcome *out_outcome,
+                           ChessEndReason *out_reason)
+{
+    if (state == NULL || out_outcome == NULL || out_reason == NULL) {
+        return CHESS_ERR_INVALID_ARG;
+    }
+    if (state->turn != CHESS_COLOR_WHITE && state->turn != CHESS_COLOR_BLACK) {
+        return CHESS_ERR_INVALID_ARG;
+    }
+
+    /* Per technical-design.md section 7:
+     * Check legal moves FIRST so a checkmate on ply 100 is not downgraded to a 50-move draw. */
+    if (!chess_has_any_legal_move(state)) {
+        if (chess_is_in_check(state, state->turn)) {
+            *out_outcome = (state->turn == CHESS_COLOR_WHITE)
+                               ? CHESS_OUTCOME_BLACK_WIN
+                               : CHESS_OUTCOME_WHITE_WIN;
+            *out_reason = CHESS_END_CHECKMATE;
+        } else {
+            *out_outcome = CHESS_OUTCOME_DRAW;
+            *out_reason = CHESS_END_STALEMATE;
+        }
+        return CHESS_OK;
+    }
+
+    if (chess_is_threefold_repetition(state)) {
+        *out_outcome = CHESS_OUTCOME_DRAW;
+        *out_reason = CHESS_END_REPETITION;
+        return CHESS_OK;
+    }
+
+    if (chess_is_fifty_move_draw(state)) {
+        *out_outcome = CHESS_OUTCOME_DRAW;
+        *out_reason = CHESS_END_FIFTY_MOVE;
+        return CHESS_OK;
+    }
+
+    if (chess_is_insufficient_material(state)) {
+        *out_outcome = CHESS_OUTCOME_DRAW;
+        *out_reason = CHESS_END_INSUFFICIENT_MATERIAL;
+        return CHESS_OK;
+    }
+
+    *out_outcome = CHESS_OUTCOME_ONGOING;
+    *out_reason = CHESS_END_NONE;
+    return CHESS_OK;
+}
+
+const char *chess_outcome_to_str(ChessOutcome outcome)
+{
+    switch (outcome) {
+        case CHESS_OUTCOME_WHITE_WIN: return "WHITE_WIN";
+        case CHESS_OUTCOME_BLACK_WIN: return "BLACK_WIN";
+        case CHESS_OUTCOME_DRAW:      return "DRAW";
+        case CHESS_OUTCOME_ONGOING:
+        default:                      return "ONGOING";
+    }
+}
+
+const char *chess_end_reason_to_str(ChessEndReason reason)
+{
+    switch (reason) {
+        case CHESS_END_CHECKMATE:             return "CHECKMATE";
+        case CHESS_END_STALEMATE:             return "STALEMATE";
+        case CHESS_END_REPETITION:            return "REPETITION";
+        case CHESS_END_FIFTY_MOVE:            return "FIFTY_MOVE";
+        case CHESS_END_INSUFFICIENT_MATERIAL: return "INSUFFICIENT_MATERIAL";
+        case CHESS_END_NONE:
+        default:                              return "NONE";
+    }
+}
