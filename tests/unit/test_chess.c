@@ -255,9 +255,9 @@ static void test_pawn_moves_and_captures(void)
     ChessMove promo_missing = make_move("a7", "a8", '\0');
     TEST_ASSERT_EQUAL_INT(CHESS_ERR_PROMOTION_REQUIRED,
                           chess_try_move(&g_state, &promo_missing, &next, NULL));
-    ChessMove promo_char = make_move("a7", "a8", 'q');
+    ChessMove promo_bad_char = make_move("a7", "a8", 'k');
     TEST_ASSERT_EQUAL_INT(CHESS_ERR_INVALID_PROMOTION,
-                          chess_try_move(&g_state, &promo_char, &next, NULL));
+                          chess_try_move(&g_state, &promo_bad_char, &next, NULL));
 }
 
 static void test_knight_bishop_rook_queen_king_moves(void)

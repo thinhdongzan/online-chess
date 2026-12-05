@@ -419,6 +419,17 @@ static void update_castling_rights(GameState *state, int from_sq, int to_sq)
     }
 }
 
+static ChessPieceType promotion_char_to_type(char promo)
+{
+    switch (promo) {
+        case 'q': return CHESS_PIECE_QUEEN;
+        case 'r': return CHESS_PIECE_ROOK;
+        case 'b': return CHESS_PIECE_BISHOP;
+        case 'n': return CHESS_PIECE_KNIGHT;
+        default:  return CHESS_PIECE_EMPTY;
+    }
+}
+
 ChessStatus chess_try_move(const GameState *state,
                            const ChessMove *move,
                            GameState *out_next,
@@ -462,6 +473,10 @@ ChessStatus chess_try_move(const GameState *state,
 
     uint32_t flags = CHESS_MOVE_FLAG_NONE;
     int new_ep_sq = CHESS_SQUARE_NONE;
+    int ep_capture_sq = CHESS_SQUARE_NONE;
+    int castle_rook_from = CHESS_SQUARE_NONE;
+    int castle_rook_to = CHESS_SQUARE_NONE;
+    ChessPiece placed_piece = moving;
 
     if (target.type != CHESS_PIECE_EMPTY) {
         flags |= CHESS_MOVE_FLAG_CAPTURE;
@@ -492,22 +507,36 @@ ChessStatus chess_try_move(const GameState *state,
                 }
                 new_ep_sq = mid_sq;
             } else if (abs_dc == 1 && dr == forward) {
-                /* Diagonal capture: requires enemy piece (en passant added in Part 2) */
+                /* Diagonal capture or En passant */
                 if (target.type == CHESS_PIECE_EMPTY) {
-                    return CHESS_ERR_ILLEGAL_PATTERN;
+                    if (move->to_sq != state->en_passant_sq) {
+                        return CHESS_ERR_ILLEGAL_PATTERN;
+                    }
+                    int cap_sq = fr * 8 + tc;
+                    ChessPiece ep_pawn = state->board[cap_sq];
+                    if (ep_pawn.type != CHESS_PIECE_PAWN ||
+                        ep_pawn.color != chess_opposite_color(moving.color)) {
+                        return CHESS_ERR_ILLEGAL_PATTERN;
+                    }
+                    ep_capture_sq = cap_sq;
+                    flags |= (CHESS_MOVE_FLAG_CAPTURE | CHESS_MOVE_FLAG_EN_PASSANT);
                 }
             } else {
                 return CHESS_ERR_ILLEGAL_PATTERN;
             }
 
-            /* Promotion validation (full promotion execution added in Part 2) */
+            /* Pawn promotion on reaching last rank */
             if (tr == promo_row) {
                 if (move->promotion == '\0') {
                     return CHESS_ERR_PROMOTION_REQUIRED;
                 }
-                return CHESS_ERR_INVALID_PROMOTION;
-            }
-            if (move->promotion != '\0') {
+                ChessPieceType promo_type = promotion_char_to_type(move->promotion);
+                if (promo_type == CHESS_PIECE_EMPTY) {
+                    return CHESS_ERR_INVALID_PROMOTION;
+                }
+                placed_piece.type = promo_type;
+                flags |= CHESS_MOVE_FLAG_PROMOTION;
+            } else if (move->promotion != '\0') {
                 return CHESS_ERR_INVALID_PROMOTION;
             }
             break;
@@ -547,11 +576,68 @@ ChessStatus chess_try_move(const GameState *state,
             break;
 
         case CHESS_PIECE_KING:
-            /* Standard 1-square king move (castling added in Part 2) */
-            if (abs_dr > 1 || abs_dc > 1) {
-                return CHESS_ERR_ILLEGAL_PATTERN;
+            if (abs_dr <= 1 && abs_dc <= 1) {
+                break;
             }
-            break;
+            /* Castling (O-O and O-O-O) */
+            if (dr == 0 && abs_dc == 2) {
+                ChessColor enemy = chess_opposite_color(moving.color);
+                int king_home = (moving.color == CHESS_COLOR_WHITE) ? 60 : 4;
+                if (move->from_sq != king_home) {
+                    return CHESS_ERR_ILLEGAL_PATTERN;
+                }
+
+                uint8_t needed_right = 0U;
+                int pass_sq = CHESS_SQUARE_NONE;
+                int extra_empty_sq = CHESS_SQUARE_NONE;
+
+                if (dc == 2) {
+                    /* Kingside O-O */
+                    needed_right = (moving.color == CHESS_COLOR_WHITE)
+                                       ? CHESS_CASTLE_WHITE_KING
+                                       : CHESS_CASTLE_BLACK_KING;
+                    castle_rook_from = king_home + 3;
+                    castle_rook_to = king_home + 1;
+                    pass_sq = king_home + 1;
+                } else {
+                    /* Queenside O-O-O */
+                    needed_right = (moving.color == CHESS_COLOR_WHITE)
+                                       ? CHESS_CASTLE_WHITE_QUEEN
+                                       : CHESS_CASTLE_BLACK_QUEEN;
+                    castle_rook_from = king_home - 4;
+                    castle_rook_to = king_home - 1;
+                    pass_sq = king_home - 1;
+                    extra_empty_sq = king_home - 3; /* b1 or b8 */
+                }
+
+                if ((state->castling_rights & needed_right) == 0U) {
+                    return CHESS_ERR_ILLEGAL_PATTERN;
+                }
+
+                ChessPiece rook = state->board[castle_rook_from];
+                if (rook.type != CHESS_PIECE_ROOK || rook.color != moving.color) {
+                    return CHESS_ERR_ILLEGAL_PATTERN;
+                }
+
+                /* Squares between King and Rook must all be empty */
+                if (state->board[pass_sq].type != CHESS_PIECE_EMPTY ||
+                    state->board[move->to_sq].type != CHESS_PIECE_EMPTY ||
+                    (extra_empty_sq != CHESS_SQUARE_NONE &&
+                     state->board[extra_empty_sq].type != CHESS_PIECE_EMPTY)) {
+                    return CHESS_ERR_PATH_BLOCKED;
+                }
+
+                /* King cannot castle out of, through, or into check */
+                if (chess_is_square_attacked(state, king_home, enemy) ||
+                    chess_is_square_attacked(state, pass_sq, enemy) ||
+                    chess_is_square_attacked(state, move->to_sq, enemy)) {
+                    return CHESS_ERR_KING_IN_CHECK;
+                }
+
+                flags |= CHESS_MOVE_FLAG_CASTLE;
+                break;
+            }
+            return CHESS_ERR_ILLEGAL_PATTERN;
 
         case CHESS_PIECE_EMPTY:
         default:
@@ -560,9 +646,20 @@ ChessStatus chess_try_move(const GameState *state,
 
     /* Apply move onto a copy and verify own King is not left in check */
     GameState next = *state;
-    next.board[move->to_sq] = moving;
+    next.board[move->to_sq] = placed_piece;
     next.board[move->from_sq].type = CHESS_PIECE_EMPTY;
     next.board[move->from_sq].color = CHESS_COLOR_NONE;
+
+    if (ep_capture_sq != CHESS_SQUARE_NONE) {
+        next.board[ep_capture_sq].type = CHESS_PIECE_EMPTY;
+        next.board[ep_capture_sq].color = CHESS_COLOR_NONE;
+    }
+
+    if (castle_rook_from != CHESS_SQUARE_NONE) {
+        next.board[castle_rook_to] = state->board[castle_rook_from];
+        next.board[castle_rook_from].type = CHESS_PIECE_EMPTY;
+        next.board[castle_rook_from].color = CHESS_COLOR_NONE;
+    }
 
     if (chess_is_in_check(&next, moving.color)) {
         return CHESS_ERR_KING_IN_CHECK;
