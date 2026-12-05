@@ -506,6 +506,354 @@ static void test_castling_rights_and_clocks(void)
     TEST_ASSERT_EQUAL_UINT8(0U, s6.castling_rights);
 }
 
+static void play_move(GameState *st, const char *from, const char *to, char promo)
+{
+    GameState next;
+    ChessMove m = make_move(from, to, promo);
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(st, &m, &next, NULL));
+    *st = next;
+}
+
+static void test_castling_valid_and_blocked_cases(void)
+{
+    const char *castle_open =
+        "r...k..r"
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "R...K..R";
+    GameState next;
+    uint32_t flags = 0;
+
+    /* White Kingside O-O */
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, castle_open,
+                                               CHESS_COLOR_WHITE, CHESS_CASTLE_ALL, -1, 0));
+    ChessMove w_oo = make_move("e1", "g1", '\0');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&g_state, &w_oo, &next, &flags));
+    TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_CASTLE) != 0U);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_KING, next.board[sq_of("g1")].type);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_ROOK, next.board[sq_of("f1")].type);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_EMPTY, next.board[sq_of("h1")].type);
+    TEST_ASSERT_EQUAL_UINT8(CHESS_CASTLE_BLACK_KING | CHESS_CASTLE_BLACK_QUEEN, next.castling_rights);
+
+    /* Black Queenside O-O-O */
+    ChessMove b_ooo = make_move("e8", "c8", '\0');
+    GameState after_b;
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&next, &b_ooo, &after_b, &flags));
+    TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_CASTLE) != 0U);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_KING, after_b.board[sq_of("c8")].type);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_ROOK, after_b.board[sq_of("d8")].type);
+    TEST_ASSERT_EQUAL_UINT8(0U, after_b.castling_rights);
+
+    /* White Queenside O-O-O (allowed even if b1 is attacked by Black Rook on b7) */
+    const char *b1_attacked =
+        "r...k..r"
+        ".r......"
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "R...K..R";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, b1_attacked,
+                                               CHESS_COLOR_WHITE, CHESS_CASTLE_ALL, -1, 0));
+    ChessMove w_ooo = make_move("e1", "c1", '\0');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&g_state, &w_ooo, &next, &flags));
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_KING, next.board[sq_of("c1")].type);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_ROOK, next.board[sq_of("d1")].type);
+
+    /* Black Kingside O-O */
+    ChessMove b_oo = make_move("e8", "g8", '\0');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&next, &b_oo, &after_b, &flags));
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_KING, after_b.board[sq_of("g8")].type);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_ROOK, after_b.board[sq_of("f8")].type);
+
+    /* Forbidden: lost right, missing rook, blocked path, king in/through/into check */
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, castle_open,
+                                               CHESS_COLOR_WHITE, CHESS_CASTLE_WHITE_QUEEN, -1, 0));
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_ILLEGAL_PATTERN, chess_try_move(&g_state, &w_oo, &next, NULL));
+
+    const char *missing_rook =
+        "....k..."
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "....K...";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, missing_rook,
+                                               CHESS_COLOR_WHITE, CHESS_CASTLE_ALL, -1, 0));
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_ILLEGAL_PATTERN, chess_try_move(&g_state, &w_oo, &next, NULL));
+
+    const char *blocked_b1 =
+        "....k..."
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "RN..K..R";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, blocked_b1,
+                                               CHESS_COLOR_WHITE, CHESS_CASTLE_ALL, -1, 0));
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_PATH_BLOCKED, chess_try_move(&g_state, &w_ooo, &next, NULL));
+
+    const char *pass_attacked =
+        "....k..."
+        ".....r.."
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "R...K..R";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, pass_attacked,
+                                               CHESS_COLOR_WHITE, CHESS_CASTLE_ALL, -1, 0));
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_KING_IN_CHECK, chess_try_move(&g_state, &w_oo, &next, NULL));
+}
+
+static void test_en_passant_and_horizontal_pin(void)
+{
+    GameState next;
+    uint32_t flags = 0;
+
+    /* White captures en passant e5xd6 after Black d7-d5 */
+    play_move(&g_state, "e2", "e4", '\0');
+    play_move(&g_state, "a7", "a6", '\0');
+    play_move(&g_state, "e4", "e5", '\0');
+    play_move(&g_state, "d7", "d5", '\0');
+    TEST_ASSERT_EQUAL_INT(sq_of("d6"), g_state.en_passant_sq);
+
+    ChessMove w_ep = make_move("e5", "d6", '\0');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&g_state, &w_ep, &next, &flags));
+    TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_CAPTURE) != 0U);
+    TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_EN_PASSANT) != 0U);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_PAWN, next.board[sq_of("d6")].type);
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_EMPTY, next.board[sq_of("d5")].type);
+
+    /* Horizontal pin edge case: removing both pawns exposes White King a5 to Black Rook h5 */
+    const char *ep_pin =
+        "....k..."
+        "........"
+        "........"
+        "K..pP..r"
+        "........"
+        "........"
+        "........"
+        "........";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, ep_pin,
+                                               CHESS_COLOR_WHITE, 0, sq_of("d6"), 0));
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_KING_IN_CHECK, chess_try_move(&g_state, &w_ep, &next, NULL));
+}
+
+static void test_pawn_promotion_quiet_and_capture(void)
+{
+    const char *promo_board =
+        "r...k..."
+        ".P......"
+        "........"
+        "........"
+        "........"
+        "........"
+        ".......p"
+        "....K...";
+    GameState next;
+    uint32_t flags = 0;
+
+    const char promos[4] = { 'q', 'r', 'b', 'n' };
+    const ChessPieceType expected[4] = {
+        CHESS_PIECE_QUEEN, CHESS_PIECE_ROOK, CHESS_PIECE_BISHOP, CHESS_PIECE_KNIGHT
+    };
+
+    /* Quiet promotions to Q, R, B, N */
+    for (int i = 0; i < 4; ++i) {
+        TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                              chess_load_board_str(&g_state, promo_board,
+                                                   CHESS_COLOR_WHITE, 0, -1, 0));
+        ChessMove m = make_move("b7", "b8", promos[i]);
+        TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&g_state, &m, &next, &flags));
+        TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_PROMOTION) != 0U);
+        TEST_ASSERT_EQUAL_INT(expected[i], next.board[sq_of("b8")].type);
+        TEST_ASSERT_EQUAL_INT(CHESS_COLOR_WHITE, next.board[sq_of("b8")].color);
+    }
+
+    /* Capture-promotion b7xa8=q delivers check to Black King on e8 */
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, promo_board,
+                                               CHESS_COLOR_WHITE, 0, -1, 0));
+    ChessMove cap_promo = make_move("b7", "a8", 'q');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&g_state, &cap_promo, &next, &flags));
+    TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_CAPTURE) != 0U);
+    TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_PROMOTION) != 0U);
+    TEST_ASSERT_TRUE((flags & CHESS_MOVE_FLAG_CHECK) != 0U);
+
+    /* Black promotion h2->h1=n */
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, promo_board,
+                                               CHESS_COLOR_BLACK, 0, -1, 0));
+    ChessMove b_promo = make_move("h2", "h1", 'n');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_try_move(&g_state, &b_promo, &next, &flags));
+    TEST_ASSERT_EQUAL_INT(CHESS_PIECE_KNIGHT, next.board[sq_of("h1")].type);
+    TEST_ASSERT_EQUAL_INT(CHESS_COLOR_BLACK, next.board[sq_of("h1")].color);
+}
+
+static void test_checkmate_and_stalemate_evaluation(void)
+{
+    ChessOutcome outcome = CHESS_OUTCOME_ONGOING;
+    ChessEndReason reason = CHESS_END_NONE;
+
+    /* Invalid args & ongoing starting position */
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_INVALID_ARG, chess_evaluate(NULL, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_INVALID_ARG, chess_evaluate(&g_state, NULL, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_ERR_INVALID_ARG, chess_evaluate(&g_state, &outcome, NULL));
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_ONGOING, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_NONE, reason);
+    TEST_ASSERT_EQUAL_STRING("ONGOING", chess_outcome_to_str(outcome));
+    TEST_ASSERT_EQUAL_STRING("NONE", chess_end_reason_to_str(reason));
+
+    /* Fool's Mate -> BLACK_WIN / CHECKMATE */
+    play_move(&g_state, "f2", "f3", '\0');
+    play_move(&g_state, "e7", "e5", '\0');
+    play_move(&g_state, "g2", "g4", '\0');
+    play_move(&g_state, "d8", "h4", '\0');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_BLACK_WIN, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_CHECKMATE, reason);
+    TEST_ASSERT_EQUAL_STRING("BLACK_WIN", chess_outcome_to_str(outcome));
+    TEST_ASSERT_EQUAL_STRING("CHECKMATE", chess_end_reason_to_str(reason));
+
+    /* Priority: checkmate at halfmove_clock == 100 must STILL be CHECKMATE, not FIFTY_MOVE */
+    g_state.halfmove_clock = 100;
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_BLACK_WIN, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_CHECKMATE, reason);
+
+    /* Scholar's Mate -> WHITE_WIN / CHECKMATE */
+    chess_init(&g_state);
+    play_move(&g_state, "e2", "e4", '\0');
+    play_move(&g_state, "e7", "e5", '\0');
+    play_move(&g_state, "f1", "c4", '\0');
+    play_move(&g_state, "b8", "c6", '\0');
+    play_move(&g_state, "d1", "h5", '\0');
+    play_move(&g_state, "g8", "f6", '\0');
+    play_move(&g_state, "h5", "f7", '\0');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_WHITE_WIN, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_CHECKMATE, reason);
+    TEST_ASSERT_EQUAL_STRING("WHITE_WIN", chess_outcome_to_str(outcome));
+
+    /* Stalemate: Black King h8, White Queen g6, White King f6, Black to move */
+    const char *stalemate_board =
+        ".......k"
+        "........"
+        ".....KQ."
+        "........"
+        "........"
+        "........"
+        "........"
+        "........";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, stalemate_board,
+                                               CHESS_COLOR_BLACK, 0, -1, 0));
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_DRAW, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_STALEMATE, reason);
+    TEST_ASSERT_EQUAL_STRING("DRAW", chess_outcome_to_str(outcome));
+    TEST_ASSERT_EQUAL_STRING("STALEMATE", chess_end_reason_to_str(reason));
+}
+
+static void test_repetition_fifty_move_and_insufficient_material(void)
+{
+    ChessOutcome outcome = CHESS_OUTCOME_ONGOING;
+    ChessEndReason reason = CHESS_END_NONE;
+
+    /* NULL safety for draw helpers */
+    TEST_ASSERT_FALSE(chess_has_any_legal_move(NULL));
+    TEST_ASSERT_FALSE(chess_is_threefold_repetition(NULL));
+    TEST_ASSERT_FALSE(chess_is_fifty_move_draw(NULL));
+    TEST_ASSERT_FALSE(chess_is_insufficient_material(NULL));
+
+    /* 1. Threefold repetition from starting position */
+    for (int rep = 0; rep < 2; ++rep) {
+        play_move(&g_state, "g1", "f3", '\0');
+        play_move(&g_state, "g8", "f6", '\0');
+        play_move(&g_state, "f3", "g1", '\0');
+        play_move(&g_state, "f6", "g8", '\0');
+    }
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_DRAW, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_REPETITION, reason);
+    TEST_ASSERT_EQUAL_STRING("REPETITION", chess_end_reason_to_str(reason));
+
+    /* 2. 50-move rule (100 half-moves without pawn move or capture) */
+    const char *fifty_board =
+        "....k..."
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "........"
+        "R...K...";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK,
+                          chess_load_board_str(&g_state, fifty_board,
+                                               CHESS_COLOR_WHITE, 0, -1, 99));
+    play_move(&g_state, "a1", "a2", '\0');
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_DRAW, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_FIFTY_MOVE, reason);
+    TEST_ASSERT_EQUAL_STRING("FIFTY_MOVE", chess_end_reason_to_str(reason));
+
+    /* 3. Insufficient material: K-K, K+B-K, K+N-K, K+B-K+B same color */
+    const char *k_vs_k =
+        "....k..." "........" "........" "........"
+        "........" "........" "........" "....K...";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_load_board_str(&g_state, k_vs_k, CHESS_COLOR_WHITE, 0, -1, 0));
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_evaluate(&g_state, &outcome, &reason));
+    TEST_ASSERT_EQUAL_INT(CHESS_OUTCOME_DRAW, outcome);
+    TEST_ASSERT_EQUAL_INT(CHESS_END_INSUFFICIENT_MATERIAL, reason);
+    TEST_ASSERT_EQUAL_STRING("INSUFFICIENT_MATERIAL", chess_end_reason_to_str(reason));
+
+    const char *kn_vs_k =
+        "....k..." "........" "........" "........"
+        "........" "........" "........" ".N..K...";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_load_board_str(&g_state, kn_vs_k, CHESS_COLOR_WHITE, 0, -1, 0));
+    TEST_ASSERT_TRUE(chess_is_insufficient_material(&g_state));
+
+    /* K+B (c1 dark) vs K+B (f8 dark) => same color => DRAW */
+    const char *kb_kb_same =
+        "....kb.." "........" "........" "........"
+        "........" "........" "........" "..B.K...";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_load_board_str(&g_state, kb_kb_same, CHESS_COLOR_WHITE, 0, -1, 0));
+    TEST_ASSERT_TRUE(chess_is_insufficient_material(&g_state));
+
+    /* K+B (c1 dark) vs K+B (c8 light) => opposite colors => ONGOING */
+    const char *kb_kb_diff =
+        "..b.k..." "........" "........" "........"
+        "........" "........" "........" "..B.K...";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_load_board_str(&g_state, kb_kb_diff, CHESS_COLOR_WHITE, 0, -1, 0));
+    TEST_ASSERT_FALSE(chess_is_insufficient_material(&g_state));
+
+    /* Two knights K+N+N vs K => NOT auto-drawn per P-07 */
+    const char *knn_vs_k =
+        "....k..." "........" "........" "........"
+        "........" "........" "........" ".N..K.N.";
+    TEST_ASSERT_EQUAL_INT(CHESS_OK, chess_load_board_str(&g_state, knn_vs_k, CHESS_COLOR_WHITE, 0, -1, 0));
+    TEST_ASSERT_FALSE(chess_is_insufficient_material(&g_state));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -516,5 +864,10 @@ int main(void)
     RUN_TEST(test_move_validation_errors_and_immutability);
     RUN_TEST(test_attack_detection_and_king_safety);
     RUN_TEST(test_castling_rights_and_clocks);
+    RUN_TEST(test_castling_valid_and_blocked_cases);
+    RUN_TEST(test_en_passant_and_horizontal_pin);
+    RUN_TEST(test_pawn_promotion_quiet_and_capture);
+    RUN_TEST(test_checkmate_and_stalemate_evaluation);
+    RUN_TEST(test_repetition_fifty_move_and_insufficient_material);
     return UNITY_END();
 }
