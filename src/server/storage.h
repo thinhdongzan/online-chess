@@ -1,6 +1,8 @@
 #ifndef ONLINE_CHESS_SERVER_STORAGE_H
 #define ONLINE_CHESS_SERVER_STORAGE_H
 
+#include "chess/chess.h"
+
 #include <sqlite3.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -21,7 +23,11 @@ typedef enum {
     STORAGE_ERR_DB              = -2,
     STORAGE_ERR_DUPLICATE       = -3,
     STORAGE_ERR_NOT_FOUND       = -4,
-    STORAGE_ERR_BUFFER_TOO_SMALL = -5
+    STORAGE_ERR_BUFFER_TOO_SMALL = -5,
+    STORAGE_ERR_MATCH_FINISHED   = -6,
+    STORAGE_ERR_MATCH_ACTIVE     = -7,
+    STORAGE_ERR_FORBIDDEN        = -8,
+    STORAGE_ERR_INVALID_PLY      = -9
 } StorageStatus;
 
 typedef struct {
@@ -42,6 +48,19 @@ typedef struct {
     char    username[STORAGE_USERNAME_BUF_SIZE];
     int     score;
 } StorageRankedUser;
+
+typedef struct {
+    int       ply; /* Starts at 1 and increases by one for each move. */
+    ChessMove move;
+    uint32_t  move_flags;
+} StorageMove;
+
+typedef struct {
+    int white_score_delta;
+    int black_score_delta;
+    int white_score;
+    int black_score;
+} StorageSettlement;
 
 /* Lifecycle: pass "chess.db" in production or ":memory:" in unit tests */
 StorageStatus storage_init(Storage *st, const char *db_path);
@@ -79,6 +98,35 @@ StorageStatus storage_get_ranking(Storage *st,
                                   StorageRankedUser *out_list,
                                   size_t max_items,
                                   size_t *out_count);
+
+/* Match IDs come from SQLite. IPs and the UTC start time are saved at creation. */
+StorageStatus storage_create_match(Storage *st,
+                                   int64_t white_user_id,
+                                   int64_t black_user_id,
+                                   const char *white_ip,
+                                   const char *black_ip,
+                                   int64_t *out_match_id);
+
+/* Appends an engine-validated move to an active match at its next ply. */
+StorageStatus storage_append_move(Storage *st, int64_t match_id, const StorageMove *move);
+
+/* Uses the protocol result and reason strings. Pass the terminal move here, if
+ * any, to commit it with the match result and scores. A settled match returns
+ * STORAGE_ERR_MATCH_FINISHED on retry. out_settlement is optional. */
+StorageStatus storage_finalize_match(Storage *st,
+                                     int64_t match_id,
+                                     const char *result,
+                                     const char *reason,
+                                     const StorageMove *last_move,
+                                     StorageSettlement *out_settlement);
+
+/* Only participants can export a settled match. On success, release *out_log
+ * with sqlite3_free(). *out_len is the UTF-8 byte count excluding the final NUL. */
+StorageStatus storage_export_log(Storage *st,
+                                  int64_t match_id,
+                                  int64_t requester_user_id,
+                                  char **out_log,
+                                  size_t *out_len);
 
 #ifdef __cplusplus
 }
