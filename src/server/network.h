@@ -2,6 +2,7 @@
 #define ONLINE_CHESS_SERVER_NETWORK_H
 
 #include "common/protocol.h"
+#include "server/match.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -146,6 +147,35 @@ NetworkStatus network_send_error(NetworkServer *srv,
 NetworkStatus network_close_connection(NetworkServer *srv,
                                        uint64_t connection_id,
                                        NetworkDisconnectReason reason);
+
+/* =========================================================================
+ *  High-level Server Application (JSON Dispatcher + Chunked Log Delivery)
+ * ========================================================================= */
+
+typedef struct {
+    NetworkServer  net;
+    Storage        storage;
+    SessionManager sessions;
+    LobbyManager   lobby;
+    MatchManager   matches;
+    MatchLogStream log_streams[NETWORK_MAX_CLIENTS];
+    int64_t        queued_auto_log_match[NETWORK_MAX_CLIENTS];
+} ServerApp;
+
+/* Initializes SQLite (marking stale ACTIVE matches as ABORTED per P-06),
+ * SessionManager, LobbyManager, MatchManager and NetworkServer callbacks. */
+NetworkStatus server_app_init(ServerApp *app, const char *db_path);
+
+NetworkStatus server_app_listen(ServerApp *app,
+                                const char *bind_ip,
+                                uint16_t port,
+                                int backlog);
+
+/* Runs one poll cycle: select() I/O, challenge timeout sweep,
+ * pending finish retries, and chunked log streaming. */
+int server_app_step(ServerApp *app, int timeout_ms, uint64_t now_ms);
+
+void server_app_shutdown(ServerApp *app);
 
 #ifdef __cplusplus
 }

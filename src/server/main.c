@@ -1,52 +1,79 @@
+#include "server/network.h"
+
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <sys/types.h>
+#include <time.h>
 
-int main(void){
-    // Create a socket
-    int listener = socket(AF_INET, SOCK_STREAM, 0);
+static volatile sig_atomic_t g_running = 1;
 
-    // Socket address structure
-    struct sockaddr_in addr;
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(8080);
+static void handle_signal(int sig)
+{
+    (void)sig;
+    g_running = 0;
+}
 
-    // Bind socket to address 
-    bind(listener, (struct sockaddr*)&addr, sizeof(addr));
+static uint64_t monotonic_now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return (uint64_t)time(NULL) * 1000ULL;
+}
 
-    // Listen for incoming connections
-    listen(listener, 5);
-    
-    // Accept a connection
-    int client = accept(listener, NULL, NULL);
-    if (client < 0) {
-        perror("accept");
-        close(listener);
+int main(int argc, char *argv[])
+{
+    uint16_t port = 8080U;
+    const char *db_path = "chess.db";
+
+    if (argc >= 2) {
+        long parsed = strtol(argv[1], NULL, 10);
+        if (parsed <= 0 || parsed > 65535) {
+            fprintf(stderr, "Usage: %s [port] [db_path]\n", argv[0]);
+            return 1;
+        }
+        port = (uint16_t)parsed;
+    }
+    if (argc >= 3) {
+        db_path = argv[2];
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+
+    ServerApp *app = (ServerApp *)calloc(1U, sizeof(ServerApp));
+    if (app == NULL) {
+        fprintf(stderr, "Failed to allocate server state\n");
         return 1;
     }
 
-    // Receive the TCP byte stream
-    char buf[8];
-    ssize_t n;
-
-    while ((n = recv(client, buf, sizeof(buf), 0)) > 0) {
-        printf("recv %zd bytes: [", n);
-        fwrite(buf, 1, (size_t)n, stdout);
-        puts("]");
+    if (server_app_init(app, db_path) != NET_OK) {
+        fprintf(stderr, "Failed to initialize server storage (%s)\n", db_path);
+        free(app);
+        return 1;
     }
 
-    if (n < 0)
-        perror("recv");
-    else
-        puts("Client closed the connection");
+    if (server_app_listen(app, "0.0.0.0", port, NETWORK_DEFAULT_BACKLOG) != NET_OK) {
+        fprintf(stderr, "Failed to bind/listen on port %u\n", (unsigned int)port);
+        server_app_shutdown(app);
+        free(app);
+        return 1;
+    }
 
-    // Release sockets
-    close(client);
-    close(listener);
-    return n < 0 ? 1 : 0;
+    printf("Online Chess server listening on 0.0.0.0:%u (db=%s)\n",
+           (unsigned int)network_server_get_port(&app->net), db_path);
+    fflush(stdout);
+
+    while (g_running) {
+        if (server_app_step(app, 100, monotonic_now_ms()) < 0) {
+            break;
+        }
+    }
+
+    printf("Shutting down Online Chess server...\n");
+    server_app_shutdown(app);
+    free(app);
+    return 0;
 }
