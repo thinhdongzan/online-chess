@@ -79,6 +79,20 @@ CliInputStatus cli_handle_input(CliState *state,
                                 char *out_feedback,
                                 size_t out_feedback_cap);
 
+/* Render a 64-character board string (a8..h1) as an ASCII 8x8 chessboard */
+int cli_render_board(const char board[CLI_BOARD_STR_LEN],
+                     char *out_buf,
+                     size_t out_cap);
+
+/* Process one decoded JSON message from the server, updating CliState,
+ * saving chunked match logs to <log_dir>/match_<id>.txt, and writing
+ * user-facing display text into out_display. */
+ProtocolStatus cli_handle_event(CliState *state,
+                                const char *json,
+                                size_t json_len,
+                                char *out_display,
+                                size_t out_display_cap);
+
 #ifdef __cplusplus
 }
 #endif

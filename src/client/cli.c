@@ -5,6 +5,14 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define CLI_MKDIR(path) _mkdir(path)
+#else
+#define CLI_MKDIR(path) mkdir((path), 0755)
+#endif
 
 static void set_feedback(char *buf, size_t cap, const char *msg)
 {
@@ -403,4 +411,472 @@ CliInputStatus cli_handle_input(CliState *state,
     set_feedback(out_feedback, out_feedback_cap,
                  "Unknown command. Type 'help' to see available commands.");
     return CLI_INPUT_ERR_SYNTAX;
+}
+
+int cli_render_board(const char board[CLI_BOARD_STR_LEN],
+                     char *out_buf,
+                     size_t out_cap)
+{
+    if (board == NULL || out_buf == NULL || out_cap == 0U || strlen(board) != 64U) {
+        return 0;
+    }
+
+    size_t pos = 0U;
+    int n = snprintf(out_buf + pos, out_cap - pos, "    a b c d e f g h\n");
+    if (n <= 0 || pos + (size_t)n >= out_cap) {
+        return 0;
+    }
+    pos += (size_t)n;
+
+    for (int r = 0; r < 8; ++r) {
+        int rank = 8 - r;
+        n = snprintf(out_buf + pos, out_cap - pos, " %d  ", rank);
+        if (n <= 0 || pos + (size_t)n >= out_cap) {
+            return 0;
+        }
+        pos += (size_t)n;
+
+        for (int c = 0; c < 8; ++c) {
+            char ch = board[r * 8 + c];
+            n = snprintf(out_buf + pos, out_cap - pos, "%c ", ch);
+            if (n <= 0 || pos + (size_t)n >= out_cap) {
+                return 0;
+            }
+            pos += (size_t)n;
+        }
+
+        n = snprintf(out_buf + pos, out_cap - pos, " %d\n", rank);
+        if (n <= 0 || pos + (size_t)n >= out_cap) {
+            return 0;
+        }
+        pos += (size_t)n;
+    }
+
+    n = snprintf(out_buf + pos, out_cap - pos, "    a b c d e f g h");
+    if (n <= 0 || pos + (size_t)n >= out_cap) {
+        return 0;
+    }
+    return 1;
+}
+
+static void abort_active_log_download(CliState *state)
+{
+    if (state == NULL) {
+        return;
+    }
+    if (state->log_dl.fp != NULL) {
+        fclose(state->log_dl.fp);
+        state->log_dl.fp = NULL;
+    }
+    if (state->log_dl.active && state->log_dl.temp_path[0] != '\0') {
+        (void)remove(state->log_dl.temp_path);
+    }
+    memset(&state->log_dl, 0, sizeof(state->log_dl));
+}
+
+static int sanitize_log_filename(const char *raw, char *out_name, size_t out_cap)
+{
+    if (raw == NULL || raw[0] == '\0' || out_name == NULL || out_cap == 0U) {
+        return 0;
+    }
+    /* Reject directory separators and traversal */
+    if (strchr(raw, '/') != NULL || strchr(raw, '\\') != NULL || strstr(raw, "..") != NULL) {
+        return 0;
+    }
+    int n = snprintf(out_name, out_cap, "%s", raw);
+    return (n > 0 && (size_t)n < out_cap) ? 1 : 0;
+}
+
+ProtocolStatus cli_handle_event(CliState *state,
+                                const char *json,
+                                size_t json_len,
+                                char *out_display,
+                                size_t out_display_cap)
+{
+    set_feedback(out_display, out_display_cap, "");
+    if (state == NULL || json == NULL || json_len == 0U) {
+        return PROTO_ERR_INVALID_ARG;
+    }
+
+    ProtocolMsgType msg_type = MSG_UNKNOWN;
+    int64_t req_id = -1;
+    ProtocolStatus st = protocol_parse_header(json, json_len, &msg_type, &req_id);
+    if (st != PROTO_OK) {
+        set_feedback(out_display, out_display_cap, "[CLIENT] Received invalid server message");
+        return st;
+    }
+
+    switch (msg_type) {
+        case MSG_OK: {
+            if (req_id > 0 && req_id == state->pending_login_req_id) {
+                int64_t uid = 0;
+                int64_t score = 0;
+                int64_t rank = 0;
+                char uname[CLI_USERNAME_BUF_SIZE] = "";
+                (void)protocol_json_get_int(json, "user_id", &uid);
+                (void)protocol_json_get_string(json, "username", uname, sizeof(uname));
+                (void)protocol_json_get_int(json, "score", &score);
+                (void)protocol_json_get_int(json, "rank", &rank);
+
+                state->logged_in = 1;
+                state->user_id = uid;
+                snprintf(state->username, sizeof(state->username), "%s", uname);
+                state->score = (int)score;
+                state->rank = (int)rank;
+                state->pending_login_req_id = 0;
+
+                if (out_display != NULL && out_display_cap > 0U) {
+                    snprintf(out_display, out_display_cap,
+                             "[LOGIN OK] Welcome %s (id=%" PRId64 ", score=%d, rank=#%d)",
+                             state->username, state->user_id, state->score, state->rank);
+                }
+            } else if (req_id > 0 && req_id == state->pending_logout_req_id) {
+                state->logged_in = 0;
+                state->user_id = 0;
+                state->username[0] = '\0';
+                state->in_match = 0;
+                state->active_match_id = 0;
+                state->pending_logout_req_id = 0;
+                set_feedback(out_display, out_display_cap, "[LOGOUT OK] Signed out.");
+            } else {
+                int64_t uid = 0;
+                int64_t cid = 0;
+                int64_t mid = 0;
+                if (protocol_json_get_int(json, "user_id", &uid) == PROTO_OK) {
+                    if (out_display != NULL && out_display_cap > 0U) {
+                        snprintf(out_display, out_display_cap,
+                                 "[OK] Account registered (user_id=%" PRId64 "). Please login.",
+                                 uid);
+                    }
+                } else if (protocol_json_get_int(json, "challenge_id", &cid) == PROTO_OK) {
+                    if (out_display != NULL && out_display_cap > 0U) {
+                        snprintf(out_display, out_display_cap,
+                                 "[OK] Challenge sent (challenge_id=%" PRId64 ").", cid);
+                    }
+                } else if (protocol_json_get_int(json, "match_id", &mid) == PROTO_OK) {
+                    if (out_display != NULL && out_display_cap > 0U) {
+                        snprintf(out_display, out_display_cap,
+                                 "[OK] Match accepted (match_id=%" PRId64 ").", mid);
+                    }
+                } else {
+                    set_feedback(out_display, out_display_cap, "[OK]");
+                }
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_ERROR: {
+            char code[64] = "UNKNOWN";
+            char msg[256] = "";
+            (void)protocol_json_get_string(json, "code", code, sizeof(code));
+            (void)protocol_json_get_string(json, "message", msg, sizeof(msg));
+            if (req_id > 0 && req_id == state->pending_login_req_id) {
+                state->pending_login_req_id = 0;
+            }
+            if (req_id > 0 && req_id == state->pending_logout_req_id) {
+                state->pending_logout_req_id = 0;
+            }
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap, "[ERROR %s] %s", code, msg);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_READY_LIST: {
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap, "[READY PLAYERS] %s", json);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_HISTORY_LIST: {
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap, "[MATCH HISTORY] %s", json);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_CHALLENGE_RECEIVED: {
+            int64_t cid = 0;
+            int64_t from_uid = 0;
+            char from_name[CLI_USERNAME_BUF_SIZE] = "";
+            (void)protocol_json_get_int(json, "challenge_id", &cid);
+            (void)protocol_json_get_int(json, "challenger_user_id", &from_uid);
+            (void)protocol_json_get_string(json, "challenger_username", from_name, sizeof(from_name));
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap,
+                         "[CHALLENGE RECEIVED] %s (id=%" PRId64 ") challenged you! "
+                         "challenge_id=%" PRId64 " -> type 'accept %" PRId64 "' or 'decline %" PRId64 "'",
+                         from_name, from_uid, cid, cid, cid);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_CHALLENGE_UPDATED: {
+            int64_t cid = 0;
+            int64_t mid = 0;
+            char status[32] = "";
+            (void)protocol_json_get_int(json, "challenge_id", &cid);
+            (void)protocol_json_get_string(json, "status", status, sizeof(status));
+            if (protocol_json_get_int(json, "match_id", &mid) == PROTO_OK && mid > 0) {
+                if (out_display != NULL && out_display_cap > 0U) {
+                    snprintf(out_display, out_display_cap,
+                             "[CHALLENGE #%" PRId64 "] %s (match_id=%" PRId64 ")",
+                             cid, status, mid);
+                }
+            } else if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap,
+                         "[CHALLENGE #%" PRId64 "] %s", cid, status);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_MATCH_STARTED: {
+            int64_t mid = 0;
+            int64_t wid = 0;
+            int64_t bid = 0;
+            int64_t ply = 0;
+            char wname[CLI_USERNAME_BUF_SIZE] = "";
+            char bname[CLI_USERNAME_BUF_SIZE] = "";
+            char board[CLI_BOARD_STR_LEN] = "";
+            char turn[8] = "WHITE";
+
+            (void)protocol_json_get_int(json, "match_id", &mid);
+            (void)protocol_json_get_int(json, "white_user_id", &wid);
+            (void)protocol_json_get_int(json, "black_user_id", &bid);
+            (void)protocol_json_get_int(json, "ply", &ply);
+            (void)protocol_json_get_string(json, "white_username", wname, sizeof(wname));
+            (void)protocol_json_get_string(json, "black_username", bname, sizeof(bname));
+            (void)protocol_json_get_string(json, "board", board, sizeof(board));
+            (void)protocol_json_get_string(json, "turn", turn, sizeof(turn));
+
+            state->in_match = 1;
+            state->active_match_id = mid;
+            state->active_ply = (int)ply;
+            snprintf(state->active_turn, sizeof(state->active_turn), "%s", turn);
+            snprintf(state->white_username, sizeof(state->white_username), "%s", wname);
+            snprintf(state->black_username, sizeof(state->black_username), "%s", bname);
+            snprintf(state->board, sizeof(state->board), "%s", board);
+            if (state->logged_in && state->user_id == wid) {
+                snprintf(state->my_color, sizeof(state->my_color), "WHITE");
+            } else if (state->logged_in && state->user_id == bid) {
+                snprintf(state->my_color, sizeof(state->my_color), "BLACK");
+            } else {
+                state->my_color[0] = '\0';
+            }
+
+            char rendered[512] = "";
+            (void)cli_render_board(state->board, rendered, sizeof(rendered));
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap,
+                         "[MATCH #%" PRId64 " STARTED] White: %s vs Black: %s (Turn: %s)\n%s",
+                         mid, wname, bname, turn, rendered);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_MOVE_APPLIED: {
+            int64_t mid = 0;
+            int64_t ply = 0;
+            char from[8] = "";
+            char to[8] = "";
+            char promo[8] = "";
+            char board[CLI_BOARD_STR_LEN] = "";
+            char turn[8] = "";
+            int in_check = 0;
+
+            (void)protocol_json_get_int(json, "match_id", &mid);
+            (void)protocol_json_get_int(json, "ply", &ply);
+            (void)protocol_json_get_string(json, "from", from, sizeof(from));
+            (void)protocol_json_get_string(json, "to", to, sizeof(to));
+            (void)protocol_json_get_string(json, "promotion", promo, sizeof(promo));
+            (void)protocol_json_get_string(json, "board", board, sizeof(board));
+            (void)protocol_json_get_string(json, "turn", turn, sizeof(turn));
+            (void)protocol_json_get_bool(json, "in_check", &in_check);
+
+            state->active_ply = (int)ply;
+            snprintf(state->active_turn, sizeof(state->active_turn), "%s", turn);
+            snprintf(state->board, sizeof(state->board), "%s", board);
+
+            char rendered[512] = "";
+            (void)cli_render_board(state->board, rendered, sizeof(rendered));
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap,
+                         "[MATCH #%" PRId64 "] Ply %d: %s->%s%s%s (Next turn: %s)\n%s",
+                         mid, (int)ply, from, to, promo,
+                         in_check ? " [CHECK!]" : "", turn, rendered);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_MATCH_RESULT: {
+            int64_t mid = 0;
+            int64_t w_delta = 0;
+            int64_t b_delta = 0;
+            int64_t w_score = 0;
+            int64_t b_score = 0;
+            char result[32] = "";
+            char reason[32] = "";
+
+            (void)protocol_json_get_int(json, "match_id", &mid);
+            (void)protocol_json_get_string(json, "result", result, sizeof(result));
+            (void)protocol_json_get_string(json, "reason", reason, sizeof(reason));
+            (void)protocol_json_get_int(json, "white_delta", &w_delta);
+            (void)protocol_json_get_int(json, "black_delta", &b_delta);
+            (void)protocol_json_get_int(json, "white_score", &w_score);
+            (void)protocol_json_get_int(json, "black_score", &b_score);
+
+            if (strcmp(state->my_color, "WHITE") == 0) {
+                state->score = (int)w_score;
+            } else if (strcmp(state->my_color, "BLACK") == 0) {
+                state->score = (int)b_score;
+            }
+
+            state->in_match = 0;
+            state->active_match_id = 0;
+            state->active_ply = 0;
+
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap,
+                         "[MATCH #%" PRId64 " FINISHED] Result: %s (Reason: %s) | "
+                         "White: %+" PRId64 " (total %" PRId64 "), Black: %+" PRId64 " (total %" PRId64 ")",
+                         mid, result, reason, w_delta, w_score, b_delta, b_score);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_LOG_BEGIN: {
+            int64_t mid = 0;
+            int64_t total_bytes = 0;
+            int64_t chunk_count = 0;
+            char raw_name[128] = "";
+            char safe_name[128] = "";
+
+            if (protocol_json_get_int(json, "match_id", &mid) != PROTO_OK ||
+                protocol_json_get_int(json, "total_bytes", &total_bytes) != PROTO_OK ||
+                protocol_json_get_int(json, "chunk_count", &chunk_count) != PROTO_OK ||
+                protocol_json_get_string(json, "filename", raw_name, sizeof(raw_name)) != PROTO_OK ||
+                !sanitize_log_filename(raw_name, safe_name, sizeof(safe_name))) {
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Invalid LOG_BEGIN metadata");
+                return PROTO_ERR_MISSING_FIELD;
+            }
+
+            abort_active_log_download(state);
+            (void)CLI_MKDIR(state->log_dir);
+
+            snprintf(state->log_dl.filename, sizeof(state->log_dl.filename), "%s", safe_name);
+            snprintf(state->log_dl.temp_path, sizeof(state->log_dl.temp_path),
+                     "%s/.tmp_%s", state->log_dir, safe_name);
+            snprintf(state->log_dl.final_path, sizeof(state->log_dl.final_path),
+                     "%s/%s", state->log_dir, safe_name);
+
+            state->log_dl.fp = fopen(state->log_dl.temp_path, "wb");
+            if (state->log_dl.fp == NULL) {
+                memset(&state->log_dl, 0, sizeof(state->log_dl));
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Cannot open temp log file");
+                return PROTO_ERR_INVALID_ARG;
+            }
+
+            state->log_dl.active = 1;
+            state->log_dl.match_id = mid;
+            state->log_dl.expected_bytes = (size_t)total_bytes;
+            state->log_dl.expected_chunks = (size_t)chunk_count;
+            state->log_dl.received_bytes = 0U;
+            state->log_dl.received_chunks = 0U;
+
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap,
+                         "[LOG] Receiving %s (%" PRId64 " bytes, %" PRId64 " chunks)...",
+                         safe_name, total_bytes, chunk_count);
+            }
+            return PROTO_OK;
+        }
+
+        case MSG_LOG_CHUNK: {
+            int64_t mid = 0;
+            int64_t seq = -1;
+            char chunk_data[8192];
+
+            if (!state->log_dl.active || state->log_dl.fp == NULL) {
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Unexpected LOG_CHUNK");
+                return PROTO_ERR_INVALID_ARG;
+            }
+            if (protocol_json_get_int(json, "match_id", &mid) != PROTO_OK ||
+                protocol_json_get_int(json, "seq", &seq) != PROTO_OK ||
+                protocol_json_get_string(json, "data", chunk_data, sizeof(chunk_data)) != PROTO_OK) {
+                abort_active_log_download(state);
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Malformed LOG_CHUNK");
+                return PROTO_ERR_MISSING_FIELD;
+            }
+            if (mid != state->log_dl.match_id || (size_t)seq != state->log_dl.received_chunks) {
+                abort_active_log_download(state);
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Out-of-order LOG_CHUNK");
+                return PROTO_ERR_INVALID_ARG;
+            }
+
+            size_t data_len = strlen(chunk_data);
+            if (data_len > 0U &&
+                fwrite(chunk_data, 1U, data_len, state->log_dl.fp) != data_len) {
+                abort_active_log_download(state);
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Write error");
+                return PROTO_ERR_INVALID_ARG;
+            }
+
+            state->log_dl.received_bytes += data_len;
+            state->log_dl.received_chunks++;
+            return PROTO_OK;
+        }
+
+        case MSG_LOG_END: {
+            int64_t mid = 0;
+            int64_t total_bytes = 0;
+            int64_t chunk_count = 0;
+
+            if (!state->log_dl.active || state->log_dl.fp == NULL) {
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Unexpected LOG_END");
+                return PROTO_ERR_INVALID_ARG;
+            }
+            if (protocol_json_get_int(json, "match_id", &mid) != PROTO_OK ||
+                protocol_json_get_int(json, "total_bytes", &total_bytes) != PROTO_OK ||
+                protocol_json_get_int(json, "chunk_count", &chunk_count) != PROTO_OK) {
+                abort_active_log_download(state);
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Malformed LOG_END");
+                return PROTO_ERR_MISSING_FIELD;
+            }
+
+            fclose(state->log_dl.fp);
+            state->log_dl.fp = NULL;
+
+            if (mid != state->log_dl.match_id ||
+                state->log_dl.received_bytes != (size_t)total_bytes ||
+                state->log_dl.received_chunks != (size_t)chunk_count ||
+                state->log_dl.received_bytes != state->log_dl.expected_bytes ||
+                state->log_dl.received_chunks != state->log_dl.expected_chunks) {
+                (void)remove(state->log_dl.temp_path);
+                memset(&state->log_dl, 0, sizeof(state->log_dl));
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Incomplete log transfer");
+                return PROTO_ERR_INVALID_ARG;
+            }
+
+            (void)remove(state->log_dl.final_path);
+            if (rename(state->log_dl.temp_path, state->log_dl.final_path) != 0) {
+                (void)remove(state->log_dl.temp_path);
+                memset(&state->log_dl, 0, sizeof(state->log_dl));
+                set_feedback(out_display, out_display_cap, "[LOG ERROR] Failed to finalize log file");
+                return PROTO_ERR_INVALID_ARG;
+            }
+
+            if (out_display != NULL && out_display_cap > 0U) {
+                snprintf(out_display, out_display_cap,
+                         "[LOG SAVED] %s (%zu bytes)",
+                         state->log_dl.final_path, state->log_dl.received_bytes);
+            }
+            memset(&state->log_dl, 0, sizeof(state->log_dl));
+            return PROTO_OK;
+        }
+
+        default:
+            set_feedback(out_display, out_display_cap, "[CLIENT] Unhandled server message");
+            return PROTO_OK;
+    }
 }
