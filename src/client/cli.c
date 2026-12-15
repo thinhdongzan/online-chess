@@ -413,6 +413,27 @@ CliInputStatus cli_handle_input(CliState *state,
     return CLI_INPUT_ERR_SYNTAX;
 }
 
+static const char *piece_to_unicode(char ch)
+{
+    switch (ch) {
+        /* White pieces: solid filled glyphs (bright on dark terminal) */
+        case 'K': return "\xe2\x99\x9a"; /* ♚ */
+        case 'Q': return "\xe2\x99\x9b"; /* ♛ */
+        case 'R': return "\xe2\x99\x9c"; /* ♜ */
+        case 'B': return "\xe2\x99\x9d"; /* ♝ */
+        case 'N': return "\xe2\x99\x9e"; /* ♞ */
+        case 'P': return "\xe2\x99\x9f"; /* ♟ */
+        /* Black pieces: hollow outline glyphs (dark interior on dark terminal) */
+        case 'k': return "\xe2\x99\x94"; /* ♔ */
+        case 'q': return "\xe2\x99\x95"; /* ♕ */
+        case 'r': return "\xe2\x99\x96"; /* ♖ */
+        case 'b': return "\xe2\x99\x97"; /* ♗ */
+        case 'n': return "\xe2\x99\x98"; /* ♘ */
+        case 'p': return "\xe2\x99\x99"; /* ♙ */
+        default:  return " ";
+    }
+}
+
 int cli_render_board(const char board[CLI_BOARD_STR_LEN],
                      char *out_buf,
                      size_t out_cap)
@@ -421,8 +442,34 @@ int cli_render_board(const char board[CLI_BOARD_STR_LEN],
         return 0;
     }
 
+    const char *CLR_RESET = "\033[0m";
+    const char *CLR_WHITE = "\033[1;97m"; /* Bright solid White */
+    const char *CLR_BLACK = "\033[37m";   /* Crisp light-gray outline for Black */
+    const char *CLR_GRID  = "\033[90m";   /* Subtle dark-gray grid & coords */
+
+    /* 8 cells x 5 columns wide: ┌─────┬─────...┐ */
+    const char *H5  = "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80"; /* ───── */
+    const char *VBAR = "\xe2\x94\x82"; /* │ */
+
+    char top_line[256];
+    char mid_line[256];
+    char bot_line[256];
+    snprintf(top_line, sizeof(top_line),
+             "\xe2\x94\x8c%s\xe2\x94\xac%s\xe2\x94\xac%s\xe2\x94\xac%s\xe2\x94\xac"
+             "%s\xe2\x94\xac%s\xe2\x94\xac%s\xe2\x94\xac%s\xe2\x94\x90",
+             H5, H5, H5, H5, H5, H5, H5, H5);
+    snprintf(mid_line, sizeof(mid_line),
+             "\xe2\x94\x9c%s\xe2\x94\xbc%s\xe2\x94\xbc%s\xe2\x94\xbc%s\xe2\x94\xbc"
+             "%s\xe2\x94\xbc%s\xe2\x94\xbc%s\xe2\x94\xbc%s\xe2\x94\xa4",
+             H5, H5, H5, H5, H5, H5, H5, H5);
+    snprintf(bot_line, sizeof(bot_line),
+             "\xe2\x94\x94%s\xe2\x94\xb4%s\xe2\x94\xb4%s\xe2\x94\xb4%s\xe2\x94\xb4"
+             "%s\xe2\x94\xb4%s\xe2\x94\xb4%s\xe2\x94\xb4%s\xe2\x94\x98",
+             H5, H5, H5, H5, H5, H5, H5, H5);
+
     size_t pos = 0U;
-    int n = snprintf(out_buf + pos, out_cap - pos, "    a b c d e f g h\n");
+    int n = snprintf(out_buf + pos, out_cap - pos,
+                     "    %s%s%s\n", CLR_GRID, top_line, CLR_RESET);
     if (n <= 0 || pos + (size_t)n >= out_cap) {
         return 0;
     }
@@ -430,7 +477,8 @@ int cli_render_board(const char board[CLI_BOARD_STR_LEN],
 
     for (int r = 0; r < 8; ++r) {
         int rank = 8 - r;
-        n = snprintf(out_buf + pos, out_cap - pos, " %d  ", rank);
+        n = snprintf(out_buf + pos, out_cap - pos,
+                     " %s%d%s  %s%s%s", CLR_GRID, rank, CLR_RESET, CLR_GRID, VBAR, CLR_RESET);
         if (n <= 0 || pos + (size_t)n >= out_cap) {
             return 0;
         }
@@ -438,21 +486,37 @@ int cli_render_board(const char board[CLI_BOARD_STR_LEN],
 
         for (int c = 0; c < 8; ++c) {
             char ch = board[r * 8 + c];
-            n = snprintf(out_buf + pos, out_cap - pos, "%c ", ch);
+            const char *glyph = piece_to_unicode(ch);
+            const char *fg = "";
+            if (ch >= 'A' && ch <= 'Z') {
+                fg = CLR_WHITE;
+            } else if (ch >= 'a' && ch <= 'z') {
+                fg = CLR_BLACK;
+            }
+            n = snprintf(out_buf + pos, out_cap - pos,
+                         "  %s%s%s  %s%s%s", fg, glyph, CLR_RESET, CLR_GRID, VBAR, CLR_RESET);
             if (n <= 0 || pos + (size_t)n >= out_cap) {
                 return 0;
             }
             pos += (size_t)n;
         }
 
-        n = snprintf(out_buf + pos, out_cap - pos, " %d\n", rank);
+        const char *border = (r < 7) ? mid_line : bot_line;
+        n = snprintf(out_buf + pos, out_cap - pos,
+                     "\n    %s%s%s\n", CLR_GRID, border, CLR_RESET);
         if (n <= 0 || pos + (size_t)n >= out_cap) {
             return 0;
         }
         pos += (size_t)n;
     }
 
-    n = snprintf(out_buf + pos, out_cap - pos, "    a b c d e f g h");
+    n = snprintf(out_buf + pos, out_cap - pos,
+                 "       %sA     B     C     D     E     F     G     H%s\n"
+                 "    %s\xe2\x99\x9a \xe2\x99\x9b \xe2\x99\x9c \xe2\x99\x9d \xe2\x99\x9e \xe2\x99\x9f White%s"
+                 "   |   %s\xe2\x99\x94 \xe2\x99\x95 \xe2\x99\x96 \xe2\x99\x97 \xe2\x99\x98 \xe2\x99\x99 Black%s",
+                 CLR_GRID, CLR_RESET,
+                 CLR_WHITE, CLR_RESET,
+                 CLR_BLACK, CLR_RESET);
     if (n <= 0 || pos + (size_t)n >= out_cap) {
         return 0;
     }
@@ -583,15 +647,128 @@ ProtocolStatus cli_handle_event(CliState *state,
         }
 
         case MSG_READY_LIST: {
-            if (out_display != NULL && out_display_cap > 0U) {
-                snprintf(out_display, out_display_cap, "[READY PLAYERS] %s", json);
+            if (out_display == NULL || out_display_cap == 0U) {
+                return PROTO_OK;
+            }
+            size_t pos = 0U;
+            int n = snprintf(out_display + pos, out_display_cap - pos,
+                             "=== READY PLAYERS ===\n"
+                             "%-5s | %-18s | %-6s | %-5s | %s\n"
+                             "------+--------------------+--------+-------+------------------",
+                             "ID", "Username", "Score", "Rank", "Status");
+            if (n <= 0 || (size_t)n >= out_display_cap) {
+                return PROTO_OK;
+            }
+            pos += (size_t)n;
+
+            const char *arr = strstr(json, "\"players\"");
+            const char *p = (arr != NULL) ? strchr(arr, '[') : NULL;
+            int rows = 0;
+            while (p != NULL) {
+                const char *obj_start = strchr(p, '{');
+                const char *arr_end = strchr(p, ']');
+                if (obj_start == NULL || (arr_end != NULL && obj_start > arr_end)) {
+                    break;
+                }
+                const char *obj_end = strchr(obj_start, '}');
+                if (obj_end == NULL) {
+                    break;
+                }
+                size_t obj_len = (size_t)(obj_end - obj_start + 1);
+                char obj[512];
+                if (obj_len < sizeof(obj)) {
+                    memcpy(obj, obj_start, obj_len);
+                    obj[obj_len] = '\0';
+                    int64_t uid = 0, score = 0, rank = 0;
+                    int pending = 0;
+                    char uname[CLI_USERNAME_BUF_SIZE] = "";
+                    (void)protocol_json_get_int(obj, "user_id", &uid);
+                    (void)protocol_json_get_string(obj, "username", uname, sizeof(uname));
+                    (void)protocol_json_get_int(obj, "score", &score);
+                    (void)protocol_json_get_int(obj, "rank", &rank);
+                    (void)protocol_json_get_bool(obj, "has_pending_challenge", &pending);
+
+                    n = snprintf(out_display + pos, out_display_cap - pos,
+                                 "\n%-5" PRId64 " | %-18s | %6" PRId64 " | #%-4" PRId64 " | %s",
+                                 uid, uname, score, rank,
+                                 pending ? "Pending challenge" : "Ready");
+                    if (n > 0 && pos + (size_t)n < out_display_cap) {
+                        pos += (size_t)n;
+                    }
+                    rows++;
+                }
+                p = obj_end + 1;
+            }
+
+            if (rows == 0) {
+                (void)snprintf(out_display + pos, out_display_cap - pos,
+                               "\n(No ready players online)");
             }
             return PROTO_OK;
         }
 
         case MSG_HISTORY_LIST: {
-            if (out_display != NULL && out_display_cap > 0U) {
-                snprintf(out_display, out_display_cap, "[MATCH HISTORY] %s", json);
+            if (out_display == NULL || out_display_cap == 0U) {
+                return PROTO_OK;
+            }
+            size_t pos = 0U;
+            int n = snprintf(out_display + pos, out_display_cap - pos,
+                             "=== MATCH HISTORY ===\n"
+                             "%-6s | %-26s | %-9s | %-12s | %s\n"
+                             "-------+----------------------------+-----------+--------------+---------------------",
+                             "Match", "White vs Black", "Result", "Reason", "Started (UTC)");
+            if (n <= 0 || (size_t)n >= out_display_cap) {
+                return PROTO_OK;
+            }
+            pos += (size_t)n;
+
+            const char *arr = strstr(json, "\"matches\"");
+            const char *p = (arr != NULL) ? strchr(arr, '[') : NULL;
+            int rows = 0;
+            while (p != NULL) {
+                const char *obj_start = strchr(p, '{');
+                const char *arr_end = strchr(p, ']');
+                if (obj_start == NULL || (arr_end != NULL && obj_start > arr_end)) {
+                    break;
+                }
+                const char *obj_end = strchr(obj_start, '}');
+                if (obj_end == NULL) {
+                    break;
+                }
+                size_t obj_len = (size_t)(obj_end - obj_start + 1);
+                char obj[1024];
+                if (obj_len < sizeof(obj)) {
+                    memcpy(obj, obj_start, obj_len);
+                    obj[obj_len] = '\0';
+                    int64_t mid = 0;
+                    char wname[CLI_USERNAME_BUF_SIZE] = "";
+                    char bname[CLI_USERNAME_BUF_SIZE] = "";
+                    char result[32] = "";
+                    char reason[32] = "";
+                    char started[32] = "";
+                    (void)protocol_json_get_int(obj, "match_id", &mid);
+                    (void)protocol_json_get_string(obj, "white_username", wname, sizeof(wname));
+                    (void)protocol_json_get_string(obj, "black_username", bname, sizeof(bname));
+                    (void)protocol_json_get_string(obj, "result", result, sizeof(result));
+                    (void)protocol_json_get_string(obj, "reason", reason, sizeof(reason));
+                    (void)protocol_json_get_string(obj, "started_at", started, sizeof(started));
+
+                    char matchup[80];
+                    snprintf(matchup, sizeof(matchup), "%s vs %s", wname, bname);
+                    n = snprintf(out_display + pos, out_display_cap - pos,
+                                 "\n#%-5" PRId64 " | %-26s | %-9s | %-12s | %s",
+                                 mid, matchup, result, reason, started);
+                    if (n > 0 && pos + (size_t)n < out_display_cap) {
+                        pos += (size_t)n;
+                    }
+                    rows++;
+                }
+                p = obj_end + 1;
+            }
+
+            if (rows == 0) {
+                (void)snprintf(out_display + pos, out_display_cap - pos,
+                               "\n(No finished matches yet)");
             }
             return PROTO_OK;
         }
@@ -665,7 +842,7 @@ ProtocolStatus cli_handle_event(CliState *state,
                 state->my_color[0] = '\0';
             }
 
-            char rendered[512] = "";
+            char rendered[6144] = "";
             (void)cli_render_board(state->board, rendered, sizeof(rendered));
             if (out_display != NULL && out_display_cap > 0U) {
                 snprintf(out_display, out_display_cap,
@@ -698,7 +875,7 @@ ProtocolStatus cli_handle_event(CliState *state,
             snprintf(state->active_turn, sizeof(state->active_turn), "%s", turn);
             snprintf(state->board, sizeof(state->board), "%s", board);
 
-            char rendered[512] = "";
+            char rendered[6144] = "";
             (void)cli_render_board(state->board, rendered, sizeof(rendered));
             if (out_display != NULL && out_display_cap > 0U) {
                 snprintf(out_display, out_display_cap,

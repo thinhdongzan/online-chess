@@ -245,7 +245,7 @@ static void test_cli_event_handler_board_and_log_file(void)
     const char *log_dir = "/tmp/it4062_test_cli_logs";
     CliState cli;
     cli_state_init(&cli, log_dir);
-    char disp[2048];
+    char disp[8192];
 
     /* Board rendering edge cases */
     TEST_ASSERT_FALSE(cli_render_board(NULL, disp, sizeof(disp)));
@@ -255,7 +255,8 @@ static void test_cli_event_handler_board_and_log_file(void)
         "rnbqkbnrpppppppp................................PPPPPPPPRNBQKBNR";
     TEST_ASSERT_FALSE(cli_render_board(start_board, disp, 10U));
     TEST_ASSERT_TRUE(cli_render_board(start_board, disp, sizeof(disp)));
-    TEST_ASSERT_NOT_NULL(strstr(disp, "a b c d e f g h"));
+    TEST_ASSERT_NOT_NULL(strstr(disp, "A     B     C     D     E     F     G     H"));
+    TEST_ASSERT_NOT_NULL(strstr(disp, "White"));
 
     /* Invalid event & error */
     TEST_ASSERT_EQUAL_INT(PROTO_ERR_INVALID_ARG, cli_handle_event(NULL, "{}", 2, disp, sizeof(disp)));
@@ -487,7 +488,7 @@ static void expect_event_type(CliState *cli, TestClient *tc, ServerApp *app,
                               uint64_t now_ms, ProtocolMsgType expected_type,
                               char *out_json, size_t out_cap)
 {
-    char disp[4096];
+    char disp[8192];
     for (int tries = 0; tries < 8; ++tries) {
         TEST_ASSERT_TRUE(test_client_recv_json_app(tc, app, now_ms, out_json, out_cap));
         ProtocolMsgType got = MSG_UNKNOWN;
