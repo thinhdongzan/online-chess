@@ -69,17 +69,8 @@ test: $(TEST_BINS)
 		done; \
 	fi
 
-coverage: CFLAGS += --coverage -O0
-coverage: clean $(TEST_BINS)
-	@if [ -z "$(TEST_BINS)" ]; then \
-		echo "No unit tests found in tests/unit/test_*.c"; \
-	else \
-		for t in $(TEST_BINS); do \
-			echo "=== Running $$t (with coverage) ==="; \
-			./$$t || exit 1; \
-		done; \
-		gcov -b $(LIB_SRCS); \
-	fi
+coverage:
+	@CC="$(CC)" CFLAGS="$(CFLAGS)" LDLIBS="$(LDLIBS)" bash tests/scripts/run_coverage.sh
 
 load-test: $(BIN_DIR)
 	@if [ -f "$(LOAD_SRC)" ]; then \
