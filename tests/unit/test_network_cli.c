@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 void setUp(void) {}
@@ -715,6 +716,214 @@ static void test_server_app_resign_disconnect_and_timeout(void)
     free(app);
 }
 
+static void test_network_queue_overflow_and_coalescing(void)
+{
+    NetworkServer *srv = (NetworkServer *)calloc(1U, sizeof(NetworkServer));
+    TEST_ASSERT_NOT_NULL(srv);
+    MockNetCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    NetworkCallbacks cbs = { mock_on_connect, mock_on_message, mock_on_disconnect };
+    TEST_ASSERT_EQUAL_INT(NET_OK, network_server_init(srv, &cbs, &ctx));
+    TEST_ASSERT_EQUAL_INT(NET_OK, network_server_listen(srv, "127.0.0.1", 0, 16));
+    uint16_t port = network_server_get_port(srv);
+
+    /* Invalid arg guards */
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, network_queue_frame(NULL, 1, (const uint8_t *)"a", 1));
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, network_queue_frame(srv, 1, NULL, 1));
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, network_queue_frame(srv, 1, (const uint8_t *)"a", 0));
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, network_queue_message(NULL, 1, "{}", 2));
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, network_send_error(NULL, 1, 1, ERR_BUSY, "x"));
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, network_close_connection(NULL, 1, NET_DISCONNECT_SERVER_CLOSE));
+    network_server_shutdown(NULL);
+
+    TestClient c1;
+    TEST_ASSERT_TRUE(test_client_connect(&c1, port));
+    for (int i = 0; i < 20 && ctx.connect_count < 1; ++i) {
+        (void)network_poll(srv, 10);
+    }
+    uint64_t cid1 = ctx.last_conn_id;
+
+    /* Send 20 coalesced frames in one burst -> exercises NETWORK_MAX_FRAMES_PER_POLL (16) & has_pending_frames */
+    const char *msg = "{\"type\":\"OK\",\"request_id\":1}";
+    uint8_t single[64];
+    size_t slen = 0U;
+    TEST_ASSERT_EQUAL_INT(PROTO_OK, protocol_encode_frame(msg, strlen(msg), single, sizeof(single), &slen));
+    uint8_t burst[20 * 64];
+    for (int i = 0; i < 20; ++i) {
+        memcpy(burst + (size_t)i * slen, single, slen);
+    }
+    test_client_send_raw(&c1, burst, 20U * slen);
+    for (int i = 0; i < 20 && ctx.msg_count < 20; ++i) {
+        (void)network_poll(srv, 10);
+    }
+    TEST_ASSERT_EQUAL_INT(20, ctx.msg_count);
+
+    /* Explicit server close */
+    TEST_ASSERT_EQUAL_INT(NET_OK, network_close_connection(srv, cid1, NET_DISCONNECT_SERVER_CLOSE));
+    TEST_ASSERT_EQUAL_INT(NET_DISCONNECT_SERVER_CLOSE, ctx.last_reason);
+    test_client_close(&c1);
+
+    /* Slow client exceeding 1 MiB send queue -> NET_ERR_QUEUE_FULL & NET_DISCONNECT_SLOW_CLIENT */
+    TestClient c2;
+    TEST_ASSERT_TRUE(test_client_connect(&c2, port));
+    for (int i = 0; i < 20 && ctx.connect_count < 2; ++i) {
+        (void)network_poll(srv, 10);
+    }
+    uint64_t cid2 = ctx.last_conn_id;
+    uint8_t *big = (uint8_t *)calloc(1U, 65536U);
+    TEST_ASSERT_NOT_NULL(big);
+    NetworkStatus last_st = NET_OK;
+    for (int i = 0; i < 20; ++i) {
+        last_st = network_queue_frame(srv, cid2, big, 65536U);
+        if (last_st != NET_OK) {
+            break;
+        }
+    }
+    free(big);
+    TEST_ASSERT_EQUAL_INT(NET_ERR_QUEUE_FULL, last_st);
+    TEST_ASSERT_EQUAL_INT(NET_DISCONNECT_SLOW_CLIENT, ctx.last_reason);
+    test_client_close(&c2);
+
+    network_server_shutdown(srv);
+    free(srv);
+}
+
+static void test_server_app_error_paths_timeout_and_recovery(void)
+{
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, server_app_init(NULL, ":memory:"));
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, server_app_listen(NULL, "127.0.0.1", 0, 8));
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, server_app_step(NULL, 0, 0ULL));
+    server_app_shutdown(NULL);
+
+    const char *db_path = "/tmp/it4062_p06_recovery.db";
+    (void)remove(db_path);
+
+    ServerApp *app = (ServerApp *)calloc(1U, sizeof(ServerApp));
+    TEST_ASSERT_NOT_NULL(app);
+    TEST_ASSERT_EQUAL_INT(NET_ERR_INVALID_ARG, server_app_init(app, ""));
+    TEST_ASSERT_EQUAL_INT(NET_OK, server_app_init(app, db_path));
+    TEST_ASSERT_EQUAL_INT(NET_OK, server_app_listen(app, "127.0.0.1", 0, 16));
+    uint16_t port = network_server_get_port(&app->net);
+
+    TestClient tc1, tc2;
+    CliState cli1, cli2;
+    cli_state_init(&cli1, "/tmp/it4062_err_p1");
+    cli_state_init(&cli2, "/tmp/it4062_err_p2");
+    TEST_ASSERT_TRUE(test_client_connect(&tc1, port));
+    TEST_ASSERT_TRUE(test_client_connect(&tc2, port));
+
+    char json[4096];
+    struct timespec ts;
+    uint64_t now = 10000ULL;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        now = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+
+    /* Unauthenticated & malformed commands -> ERROR */
+    const char *bad_cmds[] = {
+        "{\"type\":\"OK\",\"request_id\":1}",
+        "{\"type\":\"REGISTER\",\"request_id\":2,\"username\":\"only\"}",
+        "{\"type\":\"REGISTER\",\"request_id\":3,\"username\":\"a\",\"password\":\"123\"}",
+        "{\"type\":\"LOGIN\",\"request_id\":4,\"username\":\"only\"}",
+        "{\"type\":\"LOGIN\",\"request_id\":5,\"username\":\"ghost\",\"password\":\"pass1234\"}",
+        "{\"type\":\"LOGOUT\",\"request_id\":6}",
+        "{\"type\":\"LIST_READY\",\"request_id\":7}",
+        "{\"type\":\"CHALLENGE\",\"request_id\":8}",
+        "{\"type\":\"CHALLENGE_REPLY\",\"request_id\":9}",
+        "{\"type\":\"MOVE\",\"request_id\":10}",
+        "{\"type\":\"MOVE\",\"request_id\":11,\"match_id\":1,\"expected_ply\":0,\"from\":\"z9\",\"to\":\"e4\"}",
+        "{\"type\":\"MOVE\",\"request_id\":12,\"match_id\":1,\"expected_ply\":0,\"from\":\"e7\",\"to\":\"e8\",\"promotion\":\"qq\"}",
+        "{\"type\":\"RESIGN\",\"request_id\":13}",
+        "{\"type\":\"RESIGN\",\"request_id\":14,\"match_id\":999}",
+        "{\"type\":\"HISTORY\",\"request_id\":15}",
+        "{\"type\":\"GET_LOG\",\"request_id\":16}",
+        "{\"type\":\"GET_LOG\",\"request_id\":17,\"match_id\":999}"
+    };
+    for (size_t i = 0; i < sizeof(bad_cmds) / sizeof(bad_cmds[0]); ++i) {
+        test_client_send_json(&tc1, bad_cmds[i]);
+        expect_event_type(&cli1, &tc1, app, now, MSG_ERROR, json, sizeof(json));
+    }
+
+    /* Register & login both users */
+    send_cli_cmd(&cli1, &tc1, "register rec_user1 pass1234");
+    expect_event_type(&cli1, &tc1, app, now, MSG_OK, json, sizeof(json));
+    send_cli_cmd(&cli1, &tc1, "login rec_user1 pass1234");
+    expect_event_type(&cli1, &tc1, app, now, MSG_OK, json, sizeof(json));
+
+    send_cli_cmd(&cli2, &tc2, "register rec_user2 pass1234");
+    expect_event_type(&cli2, &tc2, app, now, MSG_OK, json, sizeof(json));
+    send_cli_cmd(&cli2, &tc2, "login rec_user2 pass1234");
+    expect_event_type(&cli2, &tc2, app, now, MSG_OK, json, sizeof(json));
+
+    /* Challenge -> 60s expiration via server_app_step */
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "challenge %" PRId64, cli2.user_id);
+    send_cli_cmd(&cli1, &tc1, cmd);
+    expect_event_type(&cli1, &tc1, app, now, MSG_OK, json, sizeof(json));
+    expect_event_type(&cli2, &tc2, app, now, MSG_CHALLENGE_RECEIVED, json, sizeof(json));
+    expect_event_type(&cli1, &tc1, app, now + 70000ULL, MSG_CHALLENGE_UPDATED, json, sizeof(json));
+    TEST_ASSERT_NOT_NULL(strstr(json, "EXPIRED"));
+    expect_event_type(&cli2, &tc2, app, now + 70000ULL, MSG_CHALLENGE_UPDATED, json, sizeof(json));
+
+    /* Challenge -> challenger logs out -> CANCELLED sent to target */
+    send_cli_cmd(&cli1, &tc1, cmd);
+    expect_event_type(&cli1, &tc1, app, now, MSG_OK, json, sizeof(json));
+    expect_event_type(&cli2, &tc2, app, now, MSG_CHALLENGE_RECEIVED, json, sizeof(json));
+    send_cli_cmd(&cli1, &tc1, "logout");
+    expect_event_type(&cli1, &tc1, app, now, MSG_OK, json, sizeof(json));
+    expect_event_type(&cli2, &tc2, app, now, MSG_CHALLENGE_UPDATED, json, sizeof(json));
+    TEST_ASSERT_NOT_NULL(strstr(json, "CANCELLED"));
+
+    /* Re-login, create active match, verify logout rejected, then test P-06 crash recovery */
+    send_cli_cmd(&cli1, &tc1, "login rec_user1 pass1234");
+    expect_event_type(&cli1, &tc1, app, now, MSG_OK, json, sizeof(json));
+    send_cli_cmd(&cli1, &tc1, cmd);
+    expect_event_type(&cli1, &tc1, app, now, MSG_OK, json, sizeof(json));
+    int64_t cid = 0;
+    TEST_ASSERT_EQUAL_INT(PROTO_OK, protocol_json_get_int(json, "challenge_id", &cid));
+    expect_event_type(&cli2, &tc2, app, now, MSG_CHALLENGE_RECEIVED, json, sizeof(json));
+    snprintf(cmd, sizeof(cmd), "accept %" PRId64, cid);
+    send_cli_cmd(&cli2, &tc2, cmd);
+    expect_event_type(&cli1, &tc1, app, now, MSG_MATCH_STARTED, json, sizeof(json));
+    expect_event_type(&cli2, &tc2, app, now, MSG_MATCH_STARTED, json, sizeof(json));
+
+    send_cli_cmd(&cli1, &tc1, "logout");
+    expect_event_type(&cli1, &tc1, app, now, MSG_ERROR, json, sizeof(json));
+    TEST_ASSERT_NOT_NULL(strstr(json, "BUSY"));
+
+    /* Insert a simulated stale ACTIVE row and restart ServerApp to verify P-06 */
+    int64_t stale_mid = 0;
+    TEST_ASSERT_EQUAL_INT(STORAGE_OK,
+                          storage_create_match(&app->storage, cli1.user_id, cli2.user_id,
+                                               "127.0.0.1", "127.0.0.1", &stale_mid));
+
+    test_client_close(&tc1);
+    test_client_close(&tc2);
+    cli_state_cleanup(&cli1);
+    cli_state_cleanup(&cli2);
+    server_app_shutdown(app);
+    free(app);
+
+    /* Re-open ServerApp -> stale ACTIVE match must become ABORTED (SERVER_RESTART) */
+    ServerApp *app2 = (ServerApp *)calloc(1U, sizeof(ServerApp));
+    TEST_ASSERT_NOT_NULL(app2);
+    TEST_ASSERT_EQUAL_INT(NET_OK, server_app_init(app2, db_path));
+    sqlite3_stmt *stmt = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK,
+                          sqlite3_prepare_v2(app2->storage.db,
+                                             "SELECT status, reason FROM matches WHERE match_id = ?;",
+                                             -1, &stmt, NULL));
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64)stale_mid);
+    TEST_ASSERT_EQUAL_INT(SQLITE_ROW, sqlite3_step(stmt));
+    TEST_ASSERT_EQUAL_STRING("ABORTED", (const char *)sqlite3_column_text(stmt, 0));
+    TEST_ASSERT_EQUAL_STRING("SERVER_RESTART", (const char *)sqlite3_column_text(stmt, 1));
+    sqlite3_finalize(stmt);
+
+    server_app_shutdown(app2);
+    free(app2);
+    (void)remove(db_path);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -723,5 +932,7 @@ int main(void)
     RUN_TEST(test_network_low_level_loopback_framing_and_errors);
     RUN_TEST(test_server_app_full_end_to_end_match_and_log_streaming);
     RUN_TEST(test_server_app_resign_disconnect_and_timeout);
+    RUN_TEST(test_network_queue_overflow_and_coalescing);
+    RUN_TEST(test_server_app_error_paths_timeout_and_recovery);
     return UNITY_END();
 }
