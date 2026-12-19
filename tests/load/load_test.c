@@ -1,11 +1,13 @@
 // C1: ./bin/load_test [IPv4 [port [clients [rounds]]]]
 // C2: ./bin/load_test matches IPv4 port pairs [server.db]
+// C3: ./bin/load_test torture IPv4 port normal_pairs [server.db]
 // Use a disposable server database. Each run creates new accounts.
 #include "common/protocol.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <netinet/tcp.h>
 #include <sqlite3.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -31,6 +33,8 @@ typedef struct Bot {
 typedef struct {
     int local, transport, timeout, protocol, rejected;
     double *latency;
+    Bot *fragment, *slow;
+    int torture, normal_logs;
     int samples, parallel, logs, messages;
     int64_t delta;
     double last_move;
@@ -136,11 +140,15 @@ static enum Event consume(Bot *b, int id, ProtocolMsgType type, int64_t request,
         return id == LAST_MOVE ? RESULT : DONE;
     case RESULT:
         if (type != MSG_MATCH_RESULT || !equals(json, "result", "BLACK_WIN") ||
-            !equals(json, "reason", "CHECKMATE") || field(json, "white_delta") != -3 ||
+            !equals(json, "reason", b == stats->slow ? "DISCONNECT" : "CHECKMATE") || field(json, "white_delta") != -3 ||
             field(json, "black_delta") != 3 || field(json, "white_score") != white->score - 3 ||
             field(json, "black_score") != black->score + 3) return INVALID;
         b->delta = field(json, b->black ? "black_delta" : "white_delta");
         stats->delta += b->delta;
+        if (b == stats->slow) {
+            white->delta = field(json, "white_delta");
+            stats->delta += white->delta;
+        }
         return BEGIN;
     case BEGIN:
         if (type != MSG_LOG_BEGIN) return INVALID;
@@ -153,6 +161,9 @@ static enum Event consume(Bot *b, int id, ProtocolMsgType type, int64_t request,
                 field(json, "chunk_count") != b->chunks ||
                 field(json, "total_bytes") != b->bytes) return INVALID;
             stats->logs++;
+            if (stats->fragment && b != stats->fragment && b != stats->fragment->peer &&
+                b != stats->slow && stats->fragment->sent < stats->fragment->length)
+                ++stats->normal_logs;
             return DONE;
         }
         char data[PROTOCOL_MAX_PAYLOAD_SIZE + 1];
@@ -206,13 +217,24 @@ static int phase(struct pollfd *fds, Bot *bots, int n, int id, Stats *stats)
         ++pending;
     }
 
+    // Pace only the fault socket. Other boards remain eligible for poll.
+    Bot *fragment = id == LAST_MOVE ? stats->fragment : NULL;
+    struct pollfd *paused = NULL;
+    double resume = 0;
     while (pending) {
         int left = (int)(deadline - now_ms());
         if (left <= 0) break;
+        if (paused) {
+            int wait = (int)(resume - now_ms()) + 1;
+            if (wait <= 0) {
+                paused->events = POLLOUT;
+                paused = NULL;
+            } else if (wait < left) left = wait;
+        }
         int ready = poll(fds, n, left);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) { perror("poll"); exit(2); }
-        if (!ready) break;
+        if (!ready) continue;
         for (int i = 0; i < n; ++i) {
             struct pollfd *p = &fds[i];
             Bot *b = &bots[i];
@@ -225,12 +247,17 @@ static int phase(struct pollfd *fds, Bot *bots, int n, int id, Stats *stats)
                     error = &stats->transport;
             } else if (p->events == POLLOUT) {
                 if (!b->sent) b->start = now_ms();
-                ssize_t k = send(p->fd, b->output + b->sent, b->length - b->sent, 0);
+                ssize_t k = send(p->fd, b->output + b->sent, b == fragment ? 1 : b->length - b->sent, 0);
                 if (k < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
                     continue;
                 if (k > 0) {
                     b->sent += k;
                     if (b->sent == b->length) p->events = POLLIN;
+                    else if (b == fragment) {
+                        paused = p;
+                        p->events = 0;
+                        resume = now_ms() + 3;
+                    }
                     continue;
                 }
                 error = &stats->transport;
@@ -291,6 +318,7 @@ static int phase(struct pollfd *fds, Bot *bots, int n, int id, Stats *stats)
             else ++success;
         }
     }
+    if (paused) paused->events = POLLOUT;
     for (int i = 0; i < n; ++i)
         if (fds[i].events) drop(&fds[i], &stats->timeout);
     return success;
@@ -335,10 +363,72 @@ static int scores(sqlite3 *db, Bot *bots, int n, int64_t *total)
     return ok;
 }
 
+// Read exactly one frame at a time so LOG_CHUNK stays in the socket
+// even when the server coalesces the entire log into a single TCP segment.
+static int slow_until(int fd, Stats *stats, enum Event target)
+{
+    Bot *b = stats->slow;
+    double deadline = now_ms() + 15000;
+    while (b->event != (int)target) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        int left = (int)(deadline - now_ms());
+        if (left <= 0) return 0;
+        int ready = poll(&p, 1, left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return 0;
+        size_t need = PROTOCOL_FRAME_HEADER_SIZE;
+        if (b->input.len >= need) {
+            uint32_t size = protocol_read_be32(b->input.data);
+            if (!size || size > PROTOCOL_MAX_PAYLOAD_SIZE) return 0;
+            need += size;
+        }
+        ssize_t k = recv(fd, b->input.data + b->input.len, need - b->input.len, 0);
+        if (k < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (k <= 0) return 0;
+        b->input.len += k;
+        char json[PROTOCOL_MAX_PAYLOAD_SIZE + 1];
+        size_t len;
+        ProtocolMsgType type;
+        int64_t request;
+        ProtocolStatus rc = protocol_next_frame(&b->input, json, sizeof json, &len);
+        if (rc == PROTO_NEED_MORE) continue;
+        if (rc != PROTO_OK || protocol_parse_header(json, len, &type, &request) != PROTO_OK)
+            return 0;
+        ++stats->messages;
+        b->event = consume(b, LAST_MOVE, type, request, json, stats);
+        if (b->event == INVALID) return 0;
+    }
+    return 1;
+}
+
+static int start_faults(struct pollfd *fds, Bot *bots, Stats *stats)
+{
+    struct pollfd *white = &fds[stats->slow->peer - bots];
+    struct pollfd *black = &fds[stats->slow - bots];
+    int one = 1;
+    struct linger reset = {.l_onoff = 1, .l_linger = 0};
+    if (setsockopt(fds[stats->fragment - bots].fd, IPPROTO_TCP, TCP_NODELAY,
+                   &one, sizeof one) ||
+        setsockopt(white->fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset)) {
+        perror("setsockopt");
+        return -1;
+    }
+    close(white->fd);
+    white->fd = -1;
+    stats->slow->event = RESULT;
+    if (!slow_until(black->fd, stats, CHUNK)) {
+        fprintf(stderr, "Expected BLACK_WIN/DISCONNECT and LOG_BEGIN after reset\n");
+        return -1;
+    }
+    int fd = black->fd;
+    black->fd = -1;
+    return fd;
+}
+
 static int matches(struct pollfd *fds, Bot *bots, int n, Stats *stats, sqlite3 *db)
 {
     // New accounts all start at zero. Adjacent IDs are adjacent in the ranking.
-    Bot *order[400];
+    Bot *order[404];
     for (int i = 0; i < n; ++i) order[i] = &bots[i];
     qsort(order, n, sizeof *order, by_uid);
     for (int i = 0; i < n; ++i) {
@@ -350,11 +440,21 @@ static int matches(struct pollfd *fds, Bot *bots, int n, Stats *stats, sqlite3 *
         fprintf(stderr, "Cannot verify initial accounts in server database\n");
         return 0;
     }
+    int slow_fd = -1;
+    int players = n;
     double start = 0;
     for (int id = CHALLENGE; id <= LAST_MOVE; ++id) {
+        if (id == FIRST_MOVE && stats->torture) {
+            stats->slow = order[n-1];
+            stats->fragment = order[n-3];
+            slow_fd = start_faults(fds, bots, stats);
+            if (slow_fd < 0) return 0;
+            players -= 2;
+        }
         if (id == FIRST_MOVE) start = now_ms();
-        if (phase(fds, bots, n, id, stats) != n) {
-            fprintf(stderr, "C2 failed at request %d\n", id);
+        if (phase(fds, bots, n, id, stats) != players) {
+            if (slow_fd >= 0) close(slow_fd);
+            fprintf(stderr, "Match failed at request %d\n", id);
             return 0;
         }
         if (id <= ACCEPT) {
@@ -367,6 +467,15 @@ static int matches(struct pollfd *fds, Bot *bots, int n, Stats *stats, sqlite3 *
             }
         }
     }
+    if (stats->torture) {
+        double pause = now_ms() - start;
+        int complete = slow_until(slow_fd, stats, DONE);
+        close(slow_fd);
+        printf("RST=BLACK_WIN/DISCONNECT slow_pause=%.1fms log_complete=%d "
+               "fragment_bytes=%zu normal_logs_before_final_byte=%d/%d\n",
+               pause, complete, stats->fragment->sent, stats->normal_logs, n - 4);
+        if (!complete || stats->normal_logs != n - 4) return 0;
+    }
     printf("matches=%d moves=%d %.2f moves/s logs=%d delta_score=%" PRId64 "\n",
            n / 2, stats->samples, stats->samples * 1000.0 / (stats->last_move - start),
            stats->logs, stats->delta);
@@ -377,12 +486,13 @@ static int matches(struct pollfd *fds, Bot *bots, int n, Stats *stats, sqlite3 *
         }
         printf("SQLite total before=%" PRId64 " after=%" PRId64 "\n", before, after);
     }
-    return before == after && stats->delta == 0 && stats->logs == n && stats->samples == n * 2;
+    return before == after && stats->delta == 0 && stats->logs == n - stats->torture && stats->samples == players * 2;
 }
 
 int main(int argc, char **argv)
 {
-    int parallel = argc > 1 && strcmp(argv[1], "matches") == 0;
+    int torture = argc > 1 && strcmp(argv[1], "torture") == 0;
+    int parallel = torture || (argc > 1 && strcmp(argv[1], "matches") == 0);
     if (parallel) { ++argv; --argc; }
     struct sockaddr_in addr = {.sin_family = AF_INET};
     int port = argc > 2 ? number(argv[2], 65535) : 8080;
@@ -391,14 +501,14 @@ int main(int argc, char **argv)
     if ((parallel && argc < 4) || argc > 5 || !port || !n || !rounds ||
         inet_pton(AF_INET, argc > 1 ? argv[1] : "127.0.0.1", &addr.sin_addr) != 1) {
         if (parallel)
-            fprintf(stderr, "Usage: load_test matches IPv4 port pairs(1-200) [server.db]\n");
+            fprintf(stderr, "Usage: load_test matches|torture IPv4 port pairs(1-200) [server.db]\n");
         else fprintf(stderr, "Usage: %s [IPv4 [port [clients(1-4096) [rounds(1-1000)]]]]\n", argv[0]);
         return 2;
     }
     sqlite3 *db = NULL;
     if (parallel) {
-        printf("C2 pairs=%d SQLite=%s\n", n, argc == 5 ? argv[4] : "off");
-        n *= 2;
+        printf("%s pairs=%d SQLite=%s\n", torture ? "C3 normal" : "C2", n, argc == 5 ? argv[4] : "off");
+        n = 2 * n + (torture ? 4 : 0);
         if (argc == 5 && sqlite3_open_v2(argv[4], &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
             fprintf(stderr, "Cannot open server database: %s\n", sqlite3_errmsg(db));
             sqlite3_close(db);
@@ -410,7 +520,7 @@ int main(int argc, char **argv)
     run_time = time(NULL);
     struct pollfd *fds = calloc(n, sizeof *fds);
     Bot *bots = calloc(n, sizeof *bots);
-    Stats stats = {.parallel = parallel, .latency = calloc(n * rounds, sizeof(double))};
+    Stats stats = {.torture = torture, .parallel = parallel, .latency = calloc(n * rounds, sizeof(double))};
     if (!fds || !bots || !stats.latency) { perror("calloc"); return 2; }
     if (!parallel) printf("clients=%d rounds=%d local FD_SETSIZE=%d\n", n, rounds, FD_SETSIZE);
     for (int i = 0; i < n; ++i) {
@@ -432,7 +542,7 @@ int main(int argc, char **argv)
     if (parallel) {
         passed = active == n && matches(fds, bots, n, &stats, db);
         double elapsed = now_ms() - start;
-        printf("C2 %s received=%d %.2f msg/s\n", passed ? "PASS" : "FAIL",
+        printf("%s %s received=%d %.2f msg/s\n", torture ? "C3" : "C2", passed ? "PASS" : "FAIL",
                stats.messages, elapsed > 0 ? stats.messages * 1000.0 / elapsed : 0);
         if (db) sqlite3_close(db);
     } else {
