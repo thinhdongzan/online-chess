@@ -75,7 +75,7 @@ coverage:
 load-test: $(BIN_DIR)/load_test
 
 $(BIN_DIR)/load_test: $(LOAD_SRC) $(COMMON_SRCS) src/common/protocol.h | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(INCLUDES) $(LOAD_SRC) $(COMMON_SRCS) -o $@ -lm
+	$(CC) $(CFLAGS) $(INCLUDES) $(LOAD_SRC) $(COMMON_SRCS) -o $@ $(LDLIBS)
 
 sanitize: CFLAGS += -fsanitize=address -fno-omit-frame-pointer
 sanitize: clean all
