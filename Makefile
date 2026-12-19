@@ -72,12 +72,10 @@ test: $(TEST_BINS)
 coverage:
 	@CC="$(CC)" CFLAGS="$(CFLAGS)" LDLIBS="$(LDLIBS)" bash tests/scripts/run_coverage.sh
 
-load-test: $(BIN_DIR)
-	@if [ -f "$(LOAD_SRC)" ]; then \
-		$(CC) $(CFLAGS) $(INCLUDES) $(LOAD_SRC) $(COMMON_SRCS) -o $(BIN_DIR)/load_test -lm; \
-	else \
-		echo "Load test source $(LOAD_SRC) not implemented yet."; \
-	fi
+load-test: $(BIN_DIR)/load_test
+
+$(BIN_DIR)/load_test: $(LOAD_SRC) $(COMMON_SRCS) src/common/protocol.h | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(INCLUDES) $(LOAD_SRC) $(COMMON_SRCS) -o $@ -lm
 
 sanitize: CFLAGS += -fsanitize=address -fno-omit-frame-pointer
 sanitize: clean all
