@@ -41,14 +41,14 @@ static void close_challenge_slot(LobbyManager *lobby,
     }
 }
 
-static int compare_ready_players_by_id(const void *a, const void *b)
+static int compare_sessions_by_user_id(const void *a, const void *b)
 {
-    const LobbyReadyPlayer *pa = (const LobbyReadyPlayer *)a;
-    const LobbyReadyPlayer *pb = (const LobbyReadyPlayer *)b;
-    if (pa->user_id < pb->user_id) {
+    const Session *sa = *(const Session *const *)a;
+    const Session *sb = *(const Session *const *)b;
+    if (sa->user_id < sb->user_id) {
         return -1;
     }
-    if (pa->user_id > pb->user_id) {
+    if (sa->user_id > sb->user_id) {
         return 1;
     }
     return 0;
@@ -106,7 +106,7 @@ LobbyStatus lobby_list_ready(SessionManager *sessions,
                             ? LOBBY_PAGE_MAX_ITEMS
                             : limit;
 
-    LobbyReadyPlayer all_ready[ACCOUNT_MAX_SESSIONS];
+    const Session *candidates[ACCOUNT_MAX_SESSIONS];
     size_t total_ready = 0U;
 
     for (size_t i = 0U; i < ACCOUNT_MAX_SESSIONS; ++i) {
@@ -117,7 +117,16 @@ LobbyStatus lobby_list_ready(SessionManager *sessions,
         if (after_user_id > 0 && sess->user_id <= after_user_id) {
             continue;
         }
+        candidates[total_ready++] = sess;
+    }
 
+    if (total_ready > 1U) {
+        qsort(candidates, total_ready, sizeof(candidates[0]), compare_sessions_by_user_id);
+    }
+
+    size_t emit_count = (total_ready > page_limit) ? page_limit : total_ready;
+    for (size_t i = 0U; i < emit_count; ++i) {
+        const Session *sess = candidates[i];
         int rank = 0;
         int score = 0;
         StorageStatus rank_st = storage_get_user_rank(st, sess->user_id, &rank, &score);
@@ -125,7 +134,7 @@ LobbyStatus lobby_list_ready(SessionManager *sessions,
             return LOBBY_ERR_STORAGE;
         }
 
-        LobbyReadyPlayer *entry = &all_ready[total_ready++];
+        LobbyReadyPlayer *entry = &out_players[i];
         memset(entry, 0, sizeof(*entry));
         entry->user_id = sess->user_id;
         snprintf(entry->username, sizeof(entry->username), "%s", sess->username);
@@ -134,22 +143,13 @@ LobbyStatus lobby_list_ready(SessionManager *sessions,
         entry->has_pending_challenge = (sess->pending_challenge_id != 0) ? 1 : 0;
     }
 
-    if (total_ready > 1U) {
-        qsort(all_ready, total_ready, sizeof(LobbyReadyPlayer), compare_ready_players_by_id);
-    }
-
-    size_t emit_count = (total_ready > page_limit) ? page_limit : total_ready;
-    if (emit_count > 0U) {
-        memcpy(out_players, all_ready, emit_count * sizeof(LobbyReadyPlayer));
-    }
-
     *out_count = emit_count;
     if (out_has_more != NULL) {
         *out_has_more = (total_ready > page_limit) ? 1 : 0;
     }
     if (out_next_after_user_id != NULL) {
         *out_next_after_user_id = (emit_count > 0U && total_ready > page_limit)
-                                      ? all_ready[emit_count - 1U].user_id
+                                      ? out_players[emit_count - 1U].user_id
                                       : 0;
     }
 
