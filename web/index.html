@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Online Chess — Câu lạc bộ Cờ vua Trực tuyến</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Auth Overlay (Solid matte, no blur) -->
+  <div id="auth-overlay" class="auth-overlay">
+    <div class="auth-box">
+      <div class="auth-header">
+        <div class="brand-mark">♞</div>
+        <div>
+          <h1 class="auth-title">ONLINE CHESS</h1>
+          <p class="auth-sub">Cờ vua trực tuyến • TCP Server</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="tab-login" class="auth-tab active" type="button">Đăng nhập</button>
+        <button id="tab-register" class="auth-tab" type="button">Đăng ký</button>
+      </div>
+
+      <form id="auth-form" class="auth-form" autocomplete="off">
+        <label class="field-label" for="auth-username">Tên tài khoản</label>
+        <input id="auth-username" class="field-input" type="text" placeholder="3–32 ký tự (a-z, 0-9, _, -)" required minlength="3" maxlength="32" />
+
+        <label class="field-label" for="auth-password">Mật khẩu</label>
+        <input id="auth-password" class="field-input" type="password" placeholder="6–64 ký tự" required minlength="6" maxlength="64" />
+
+        <div id="auth-error" class="form-error hidden"></div>
+        <div id="auth-info" class="form-info hidden"></div>
+
+        <button id="auth-submit" class="btn btn-primary btn-block" type="submit">Đăng nhập</button>
+      </form>
+
+      <div class="auth-footer">
+        <div class="auth-conn-wrap">
+          <span id="auth-conn-dot" class="status-dot offline"></span>
+          <span id="auth-conn-text">Đang kết nối tới máy chủ...</span>
+        </div>
+        <button id="btn-theme-auth" class="btn btn-ghost btn-sm" type="button" title="Chuyển giao diện Sáng / Tối">☀ Sáng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main 3-Column Application Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Left Navigation Rail -->
+    <aside class="nav-rail">
+      <div class="nav-brand" title="Online Chess">♞</div>
+
+      <nav class="nav-links">
+        <button class="nav-btn active" data-panel="lobby" type="button">
+          <span class="nav-icon">≡</span>
+          <span class="nav-label">Sảnh</span>
+        </button>
+        <button class="nav-btn" data-panel="match" type="button">
+          <span class="nav-icon">♟</span>
+          <span class="nav-label">Ván đấu</span>
+        </button>
+        <button class="nav-btn" data-panel="history" type="button">
+          <span class="nav-icon">◷</span>
+          <span class="nav-label">Lịch sử</span>
+        </button>
+      </nav>
+
+      <div class="nav-bottom">
+        <button id="btn-theme-nav" class="nav-btn" type="button" title="Chuyển giao diện Sáng / Tối">
+          <span id="theme-nav-icon" class="nav-icon">☀</span>
+          <span id="theme-nav-label" class="nav-label">Sáng</span>
+        </button>
+        <button id="btn-logout" class="nav-btn nav-logout" type="button" title="Đăng xuất">
+          <span class="nav-icon">↪</span>
+          <span class="nav-label">Thoát</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center Board Stage -->
+    <main class="board-stage">
+      <div class="board-column">
+        <!-- Top Player Bar (Opponent) -->
+        <div class="player-bar" id="top-player-bar">
+          <div class="player-ident">
+            <span id="top-color-box" class="color-swatch swatch-black"></span>
+            <span id="top-player-name" class="player-name">Chờ đối thủ...</span>
+            <span id="top-player-meta" class="player-meta"></span>
+          </div>
+          <div id="top-turn-tag" class="turn-tag hidden">ĐANG ĐI</div>
+        </div>
+
+        <!-- 8x8 Chessboard Container -->
+        <div class="board-frame">
+          <div id="chessboard" class="chessboard" aria-label="Bàn cờ vua 8x8"></div>
+
+          <!-- Promotion Picker (Shown inline when pawn reaches last rank) -->
+          <div id="promo-modal" class="promo-modal hidden">
+            <div class="promo-box">
+              <div class="promo-title">Chọn quân phong cấp</div>
+              <div id="promo-choices" class="promo-choices"></div>
+              <button id="promo-cancel" class="btn btn-secondary btn-sm" type="button">Hủy</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Player Bar (Self) -->
+        <div class="player-bar" id="bottom-player-bar">
+          <div class="player-ident">
+            <span id="bottom-color-box" class="color-swatch swatch-white"></span>
+            <span id="bottom-player-name" class="player-name">—</span>
+            <span id="bottom-player-meta" class="player-meta"></span>
+          </div>
+          <div class="player-actions">
+            <div id="bottom-turn-tag" class="turn-tag hidden">LƯỢT BẠN</div>
+            <button id="btn-flip" class="btn btn-ghost btn-sm" type="button" title="Xoay bàn cờ">⇅ Xoay</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Control Panel -->
+    <aside class="side-panel">
+      <!-- Connection & Self Status Header -->
+      <div class="panel-topbar">
+        <div class="conn-indicator">
+          <span id="conn-dot" class="status-dot offline"></span>
+          <span id="conn-label">Mất kết nối</span>
+        </div>
+        <div id="self-stats" class="self-stats">0 điểm • Hạng —</div>
+      </div>
+
+      <!-- Incoming Challenge Notification Banner -->
+      <div id="challenge-banner" class="challenge-banner hidden">
+        <div class="challenge-banner-top">
+          <strong>Lời thách đấu mới</strong>
+          <span id="challenge-countdown" class="countdown-tag">60s</span>
+        </div>
+        <div id="challenge-banner-text" class="challenge-banner-text"></div>
+        <div class="challenge-banner-actions">
+          <button id="btn-accept-challenge" class="btn btn-primary btn-sm" type="button">Chấp nhận</button>
+          <button id="btn-decline-challenge" class="btn btn-secondary btn-sm" type="button">Từ chối</button>
+        </div>
+      </div>
+
+      <!-- Outgoing Challenge Waiting Banner -->
+      <div id="outgoing-banner" class="outgoing-banner hidden">
+        <div class="challenge-banner-top">
+          <strong>Đang chờ đối thủ trả lời...</strong>
+          <span id="outgoing-countdown" class="countdown-tag">60s</span>
+        </div>
+        <div id="outgoing-banner-text" class="challenge-banner-text"></div>
+      </div>
+
+      <!-- Toast / Notice Bar -->
+      <div id="notice-bar" class="notice-bar hidden"></div>
+
+      <!-- PANEL 1: LOBBY -->
+      <section id="panel-lobby" class="panel-section">
+        <div class="section-head">
+          <h2>Người chơi sẵn sàng</h2>
+          <button id="btn-refresh-lobby" class="btn btn-secondary btn-sm" type="button">Làm mới</button>
+        </div>
+        <p class="section-hint">Chỉ thách đấu được người đang rảnh và chênh lệch tối đa 10 bậc hạng.</p>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Người chơi</th>
+                <th class="num">Điểm</th>
+                <th class="num">Hạng</th>
+                <th class="act"></th>
+              </tr>
+            </thead>
+            <tbody id="lobby-tbody">
+              <tr><td colspan="4" class="empty-cell">Chưa có dữ liệu...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- PANEL 2: MATCH -->
+      <section id="panel-match" class="panel-section hidden">
+        <div class="section-head">
+          <h2 id="match-title">Chưa vào ván đấu</h2>
+          <span id="match-ply-badge" class="mono-tag">Ply 0</span>
+        </div>
+
+        <div id="match-result-box" class="result-box hidden">
+          <div id="match-result-title" class="result-title"></div>
+          <div id="match-result-sub" class="result-sub"></div>
+          <button id="btn-download-current-log" class="btn btn-primary btn-sm hidden" type="button">
+            Tải biên bản (.txt)
+          </button>
+        </div>
+
+        <div class="moves-header">
+          <span>Nước</span>
+          <span>Trắng</span>
+          <span>Đen</span>
+        </div>
+        <div id="moves-list" class="moves-list">
+          <div class="empty-cell">Vào sảnh để thách đấu một người chơi.</div>
+        </div>
+
+        <div class="match-controls">
+          <button id="btn-resign" class="btn btn-danger btn-block" type="button" disabled>
+            Xin đầu hàng (Resign)
+          </button>
+        </div>
+      </section>
+
+      <!-- PANEL 3: HISTORY & LOGS -->
+      <section id="panel-history" class="panel-section hidden">
+        <div class="section-head">
+          <h2>Lịch sử trận đấu</h2>
+          <button id="btn-refresh-history" class="btn btn-secondary btn-sm" type="button">Làm mới</button>
+        </div>
+
+        <div id="history-list" class="history-list">
+          <div class="empty-cell">Chưa có trận đấu nào.</div>
+        </div>
+
+        <!-- Inline Log Viewer -->
+        <div id="log-viewer" class="log-viewer hidden">
+          <div class="log-viewer-head">
+            <strong id="log-viewer-title">Biên bản</strong>
+            <div class="log-viewer-actions">
+              <button id="btn-save-log-file" class="btn btn-primary btn-sm" type="button">Tải .txt</button>
+              <button id="btn-close-log" class="btn btn-secondary btn-sm" type="button">Đóng</button>
+            </div>
+          </div>
+          <pre id="log-viewer-content" class="log-viewer-content"></pre>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
