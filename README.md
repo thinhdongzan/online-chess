@@ -1,6 +1,6 @@
 # Cờ vua trực tuyến — Bài tập lớn IT4062
 
-Ứng dụng cho phép hai người chơi cờ vua qua mạng, đồng thời hỗ trợ nhiều người kết nối và nhiều trận diễn ra song song. Server quản lý trạng thái chính, kiểm tra nước đi và quyết định kết quả. Client cung cấp giao diện dòng lệnh cho người chơi.
+Ứng dụng cho phép hai người chơi cờ vua qua mạng, đồng thời hỗ trợ nhiều người kết nối và nhiều trận diễn ra song song. Server viết bằng C quản lý trạng thái chính, kiểm tra nước đi và quyết định kết quả. Người chơi có thể tham gia qua **giao diện dòng lệnh (`bin/client`)** hoặc **giao diện Web (`web/`)** kết nối trực tiếp tới cùng một server TCP.
 
 ## Thành viên nhóm
 
@@ -68,7 +68,36 @@ Nhập từng lệnh tại dấu nhắc `>` của client và chờ phản hồi 
 
 Đen chiếu hết và được cộng 3 điểm, Trắng bị trừ 3 điểm. Hai client tự nhận log. Dùng `history` để xem lịch sử, `log <match_id>` để tải lại log, `help` để xem danh sách lệnh và `quit` để thoát. Chỉ có thể thách đấu người đang rảnh và chênh lệch tối đa 10 hạng.
 
-## 3. Unit test
+## 3. Chạy giao diện Web (Web UI)
+
+Ngoài client dòng lệnh, dự án bổ sung giao diện Web (`web/`) sử dụng HTML/CSS/JavaScript thuần kết hợp cầu nối **WebSocket ↔ TCP (`web/bridge.js`)** viết bằng **Node.js thuần** (không cần `npm install`).
+
+**Yêu cầu:** Máy đã cài `Node.js` (khuyên dùng v18+).
+
+**Terminal 1** — Khởi động C server (như mục 2).
+
+```bash
+./bin/server 8080 chess.db
+```
+
+**Terminal 2** — Khởi động cầu nối WebSocket–TCP và máy chủ web tĩnh.
+
+```bash
+node web/bridge.js 3000 127.0.0.1 8080
+```
+
+Cú pháp là `node web/bridge.js [web_port] [tcp_host] [tcp_port] [--quiet]`. Giá trị mặc định lần lượt là `3000`, `127.0.0.1` và `8080`. Cầu nối sẽ in log giao tiếp thời gian thực giữa trình duyệt và C server (tự động ẩn mật khẩu); thêm cờ `--quiet` nếu muốn tắt log.
+
+**Trình duyệt** — Mở [http://localhost:3000](http://localhost:3000) (có thể mở 2 tab để tự đấu thử, hoặc đấu trực tiếp giữa 1 tab Web và 1 cửa sổ `./bin/client` trên cùng server).
+
+**Tính năng chính trên Web UI:**
+- Đăng ký, đăng nhập và quản lý phiên; tự báo lỗi từ server.
+- Sảnh chờ trực tuyến, thách đấu trong phạm vi chênh lệch tối đa 10 hạng, đếm ngược lời mời 60 giây.
+- Bàn cờ SVG hỗ trợ cả **click chọn ô** và **kéo thả (drag & drop)**, tự xoay theo màu quân, hộp chọn quân phong cấp và cảnh báo chiếu Vua.
+- Xem lịch sử trận đấu, xem trực tiếp hoặc tải biên bản `match_<id>.txt`.
+- Hỗ trợ chuyển đổi giao diện **Tối / Sáng** (lưu tự động trên trình duyệt).
+
+## 4. Unit test
 
 ```bash
 make test
@@ -81,7 +110,7 @@ make bin/test_chess
 ./bin/test_chess
 ```
 
-## 4. Đo độ bao phủ mã nguồn
+## 5. Đo độ bao phủ mã nguồn
 
 ```bash
 make coverage
@@ -92,7 +121,7 @@ make coverage
 - Xem dòng `OVERALL` và kết luận `PASS` hoặc `FAIL`. Ngưỡng mặc định là **90%**. Để thử ngưỡng khác, dùng `COVERAGE_THRESHOLD=95 make coverage`.
 - Dữ liệu đo nằm trong `build/cov/`. Nếu có `lcov` và `genhtml` và bước tạo báo cáo thành công, mở `coverage_html/index.html` bằng trình duyệt. Mỗi lần chạy sẽ thay thế báo cáo cũ.
 
-## 5. Kiểm thử tải
+## 6. Kiểm thử tải
 
 **Dùng cơ sở dữ liệu riêng.** Mỗi lần chạy tạo thêm tài khoản bot và có thể ghi kết quả trận. Ví dụ dưới đây dùng cổng 9090 để tách khỏi server chơi thử.
 
@@ -142,3 +171,4 @@ Cả ba kịch bản trả mã thoát `0` khi đạt yêu cầu. Khi có lỗi, 
 - [Thiết kế kỹ thuật và giao thức TCP](docs/technical-design.md)
 - [Kế hoạch triển khai](docs/implementation-plan.md)
 - [Kế hoạch kiểm thử](docs/testing-plan.md)
+- [Báo cáo kết quả kiểm thử](docs/test-report.md)
